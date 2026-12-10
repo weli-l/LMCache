@@ -320,6 +320,13 @@ because every ``L2AdapterEvictionState`` owns its own policy instance.
        when ``max_capacity_gb`` is ``0`` (disabled); set a non-zero
        ``max_capacity_gb`` to enable the watermark-triggered eviction
        controller. Locked keys (in-flight loads) are skipped.
+   * - ``yuanrong``
+     - ``delete`` removes objects from the yuanrong worker and frees
+       aggregate byte accounting, but ``get_usage`` only counts the keys
+       this instance wrote: yuanrong evicts without notifying its
+       clients. Leave ``max_capacity_gb`` at ``0`` for a pool shared by
+       several instances and let yuanrong manage its capacity. Locked
+       keys (in-flight loads) are skipped.
    * - ``dax``
      - Full support. ``delete`` removes unlocked keys from the in-memory
        index immediately and recycles fixed slots once active read borrows

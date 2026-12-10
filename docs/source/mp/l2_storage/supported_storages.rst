@@ -55,6 +55,9 @@ target.
    * - :doc:`Aerospike <aerospike>`
      - ``aerospike``
      - Remote & Distributed
+   * - :doc:`Yuanrong Datasystem <yuanrong>`
+     - ``yuanrong``
+     - Remote & Distributed
    * - :doc:`WQS <wqs>`
      - ``wqs_store``
      - Remote & Distributed (vendor-provided)

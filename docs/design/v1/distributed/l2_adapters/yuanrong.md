@@ -1,0 +1,257 @@
+# Yuanrong Datasystem L2 Adapter Design
+
+This document describes the built-in `yuanrong` L2 adapter for LMCache
+multiprocess mode. The adapter stores KV cache objects in a
+[yuanrong-datasystem](https://pypi.org/project/openyuanrong-datasystem/)
+worker (the openEuler *openYuanrong DataSystem*) through the host-memory
+`KVClient` of its Python SDK (`yr.datasystem`).
+
+Source: `lmcache/v1/distributed/l2_adapters/yuanrong_l2_adapter.py` and
+`lmcache/v1/distributed/l2_adapters/yuanrong_client.py`.
+
+## Goals
+
+- Let several LMCache instances share one in-memory KV pool. The main
+  use case is a prefill/decode-disaggregated deployment in which the
+  prefill nodes and the decode nodes run on different accelerators: the
+  prefill instance stores a chunk, and the decode instance loads it
+  instead of recomputing the prefix.
+- Stay within the standard `L2AdapterInterface` contract (submit, event
+  fd, query result) so neither controller needs changes.
+- Need no change to yuanrong-datasystem: only the published Python SDK
+  is used.
+
+## Non-goals
+
+- Replacing the KV transfer channel between prefill and decode. The
+  adapter only shares cached prefixes through the pool.
+- Device-memory objects. The adapter's L1 is host memory (DRAM), so it
+  uses the host `KVClient`, not `HeteroClient`.
+- LMCache-managed capacity for the pool. yuanrong evicts on its own;
+  see [Accounting and eviction](#accounting-and-eviction).
+
+## Module layout
+
+| Module | Content |
+|---|---|
+| `yuanrong_client.py` | `object_key_to_yuanrong_key`, the `YuanrongKVClientInterface` protocol, and `YuanrongKVClient`, which imports `yr` and calls the SDK. |
+| `yuanrong_l2_adapter.py` | `YuanrongL2AdapterConfig`, `YuanrongL2Adapter`, and the registry entries. |
+
+The adapter modules are imported when `lmcache server` lists its adapter
+types, on every installation. `yuanrong_client.py` therefore imports the
+SDK only inside `YuanrongKVClient.__init__` and turns a missing SDK into
+a `RuntimeError` that names the package to install. `yuanrong_l2_adapter.py`
+imports cleanly without the SDK.
+
+## Dependencies
+
+- `openyuanrong-datasystem` (Python module `yr`), installed in the
+  environment of the `lmcache server` process on every node that uses
+  the adapter.
+- A running yuanrong worker on each node, started with `dscli start -w`.
+
+## Operation mapping
+
+| `L2AdapterInterface` method | yuanrong SDK call | Notes |
+|---|---|---|
+| `submit_store_task` | `mset(keys, vals, NONE_L2_CACHE_EVICT, 0, NONE)` | values are byte memoryviews of the L1 objects; no intermediate copy |
+| `submit_lookup_and_lock_task` | `exist(keys)` | the lock is a local reference count |
+| `submit_load_task` | `get_read_only_buffers(keys)`, then `immutable_data()` on each buffer | copied into the L1 object after a size check |
+| `submit_unlock` | none | decrements the local reference count |
+| `delete` | `delete(keys)` | skips locally locked keys |
+
+`WriteMode.NONE_L2_CACHE_EVICT` keeps objects in worker memory and makes
+them evictable when the worker runs out of memory. `ExistenceOpt.NONE`
+overwrites an existing object, because LMCache stores a key again after
+the chunk was evicted from L1 and recomputed.
+
+Two properties of the SDK binding shape the adapter:
+
+- `mset` takes the length of a value from the item count of the Python
+  buffer, not from its byte size. The adapter therefore hands over each
+  object as `memoryview(obj.byte_array).cast("B")`. A float32 view would
+  store a quarter of the object.
+- A memoryview returned by `immutable_data()` keeps the worker buffer
+  that backs it alive. The adapter copies each value while the memoryview
+  is still referenced and drops it afterwards.
+
+## Key layout
+
+Keys are built with `key_codec.format_storage_key` and then restricted to
+the yuanrong key alphabet:
+
+```
+{model}@{rank}@{group}@{hash}{suffix}
+```
+
+| Field | Value |
+|---|---|
+| `model` | model name; a local path such as `/models/qwen` becomes `%2Fmodels%2Fqwen` |
+| `rank` | `kv_rank` as 8 hex digits |
+| `group` | `object_group_id` in hex |
+| `hash` | chunk hash in hex |
+| `suffix` | `@<cache_salt>` and `@<tags token>` when present |
+
+Example: model `Qwen/Qwen3-32B`, `kv_rank` 0, chunk hash `ab12...` gives
+`Qwen%2FQwen3-32B@00000000@0@ab12...`.
+
+yuanrong accepts at most 1024 bytes per key and only the characters
+`[a-zA-Z0-9.\-_!@#%^*()+=:;]`. `object_key_to_yuanrong_key` percent-encodes
+every other character of the name as UTF-8, including a literal `%`. The
+encoding therefore never maps two object keys to one yuanrong key, and it
+also covers characters of a cache salt.
+
+Two instances address the same object only when they produce the same
+key: same model name string, same TP world size (part of `kv_rank`),
+same chunk size, same block size and same KV dtype. The chunk hash is
+`blake3` by default and is therefore the same on every node. A server
+that falls back to the builtin `hash`, for example with
+`--hash-algorithm builtin`, logs a warning; all nodes then need the same
+`PYTHONHASHSEED`.
+
+## Threading model
+
+```
+StoreController thread                yuanrong-l2 worker thread
+  submit_store_task(keys, objs)
+    task id under _lock
+    executor.submit(_store)  --->      mset(...)          one call per batch
+                                       account accepted keys
+    (polls the store event fd)         result under _lock
+                                   notify listeners
+                                   store_efd.notify()  --->
+    pop_completed_store_tasks()
+```
+
+- A `ThreadPoolExecutor` with `num_workers` threads runs the blocking
+  SDK calls, so the controller threads never wait for the worker.
+- `_lock` protects the task-id counter, the three result maps, the
+  lock reference counts, the key-size table and the closed flag. SDK
+  calls and listener callbacks never run under `_lock`.
+- A task records its result, and listeners are notified, before the task
+  signals its event fd. A controller that observes a completed task
+  therefore sees accounting that already includes it.
+- A task is queued under `_lock` together with its task id, so it is
+  either queued before `close` shuts the executor down or not at all.
+  After `close`, a submitted task id completes at once as a failed store
+  task or a bitmap without set bits.
+- `delete` runs on its caller's thread (the eviction controller or an
+  HTTP handler), as the Valkey adapter does.
+
+### GIL stalls
+
+The yuanrong SDK executes its blocking calls in C++ without releasing
+the GIL. While a call runs, no other Python thread in the `lmcache
+server` process makes progress: RPC handlers and the controllers wait.
+The SDK calls of all worker threads run one at a time for the same
+reason, so more worker threads do not remove a stall.
+
+Each task is therefore split into calls that carry at most
+`_MAX_KEYS_PER_REQUEST` (1000) keys and `_MAX_BYTES_PER_REQUEST` (32 MiB)
+of payload. Between two calls the worker thread releases the GIL, so the
+rest of the server process runs. A KV chunk can be tens of megabytes, so
+the byte bound is what keeps a usual stall in the range of a memory copy.
+A single object above the bound is sent alone.
+
+The split also lets the worker threads interleave: the calls of a small
+lookup task run between two calls of a large store task, so the lookup
+waits for at most one call instead of the whole store.
+
+A call that waits for the worker is bounded by `request_timeout_ms`
+(9000 ms by default). Lower it when the server must stay responsive
+while a worker is unreachable.
+
+## Error model
+
+The SDK reports a failed call as `RuntimeError`. Each task handles its
+calls one by one, so a failed call does not discard what the other calls
+of the task achieved:
+
+| Operation | Outcome of a failed call |
+|---|---|
+| Store | The task fails. Keys that earlier calls of the task stored stay stored and accounted. |
+| Lookup | The bits of the keys in that call stay clear and the keys are not locked. |
+| Load | The bits of the keys in that call stay clear. |
+| Delete | The keys in that call stay counted. The error is logged; `delete` does not raise. |
+
+A store task also fails when the worker rejects individual keys, which
+`mset` reports without raising.
+
+An exception that is not an SDK error ends the task at the point where
+it occurred. The worker function logs it and records a failed store task
+or a bitmap whose remaining bits are clear, so every submitted task id
+completes and no controller waits forever.
+
+A load can miss a key that the lookup found, because yuanrong may evict
+the object in between. The SDK reports a read in which *no* key of the
+call exists as a `K_NOT_FOUND` error instead of returning missing
+entries. `YuanrongKVClient.get` turns that error into missing entries,
+so such a read is a miss and neither a failed task nor an error log. Any
+other error of a read keeps the code the worker reported and fails the
+task. The local lock only blocks this adapter's own `delete`; it does
+not pin the object in yuanrong. The PrefetchController already treats a
+cleared load bit as a miss.
+
+## Size validation on load
+
+The size of the returned value must equal the byte size of the L1
+object. A mismatch clears the bit and logs the key; the object's content
+is left untouched. The check prevents writing past the end of an L1
+object when two instances with different layouts share a pool.
+
+## Accounting and eviction
+
+- After each successful store call the adapter records the size of each
+  key it has not seen before in `_key_sizes` and passes only those keys
+  to `_notify_keys_stored`. Storing an existing key again therefore does
+  not count its bytes twice.
+- `delete` reports the keys that the worker did not list as failed, with
+  their recorded size. Keys evicted by yuanrong itself, or deleted by
+  another instance, stay counted until this instance passes them to
+  `delete`. A lookup that does not find a key leaves the count unchanged:
+  the answer may be older than a store of the same key that finished in
+  the meantime.
+- `get_usage()` consequently reflects what *this instance* wrote, not
+  how full the shared pool is. Leave `max_capacity_gb` at `0` for a
+  shared pool and let yuanrong evict; an LMCache-side watermark computed
+  from local bookkeeping would be wrong.
+- Locked keys are skipped by `delete` and remain candidates for the
+  next eviction cycle. Unlocking a key that is not locked does nothing.
+
+## Configuration
+
+```bash
+--l2-adapter '{"type": "yuanrong", "worker_addr": "10.0.0.1:31501", "shared": true}'
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `worker_addr` | unset | `host:port` of the yuanrong worker on this node. When unset, the SDK reads `DATASYSTEM_HOST` and `DATASYSTEM_PORT` from the environment. |
+| `connect_timeout_ms` | `9000` | Connection timeout passed to `KVClient`. Also the request timeout when `request_timeout_ms` is `0`. |
+| `request_timeout_ms` | `0` | Timeout of one SDK call. `0` makes the SDK use `connect_timeout_ms`. |
+| `num_workers` | `4` | Threads that run SDK calls. |
+| `max_capacity_gb` | `0` | Capacity for `get_usage()`; `0` disables usage-based eviction. |
+| `shared` | `false` | Set `true` when several instances use the same pool, so the coordinator reports the pool as shared. |
+| `eviction` | unset | Common L2 eviction block; see `overall.md`. |
+
+## Status
+
+`report_status()` adds `worker_addr`, `stored_object_count`,
+`locked_key_count`, `failed_task_count`, `current_size_bytes` and
+`max_capacity_bytes` to the mandatory `is_healthy` flag.
+`failed_task_count` counts store, lookup and load tasks in which an SDK
+call failed and never resets, so a non-zero value after a benchmark run
+means the pool rejected or could not serve some operations.
+
+## Testing
+
+`tests/v1/distributed/test_yuanrong_l2_adapter.py` drives the adapter
+through `L2AdapterInterface` with an in-memory fake of
+`YuanrongKVClientInterface`. The fake reproduces the SDK properties the
+adapter relies on: a value is as long as its item count and a delete
+reports only failed keys. The tests of `YuanrongKVClient` splice a fake
+`yr` package into `sys.modules` for the duration of one test; its client
+raises for a read in which no key exists, like the real one. The
+integration test in the same file goes through `create_l2_adapter` to the
+real SDK, covers a read in which no key exists, and runs only when
+`LMCACHE_YUANRONG_WORKER_ADDR` names a reachable worker.

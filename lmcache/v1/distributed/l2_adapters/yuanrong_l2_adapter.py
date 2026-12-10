@@ -1,0 +1,694 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Yuanrong Datasystem L2 adapter for LMCache MP mode.
+
+The adapter keeps KV cache objects in the host memory of a local
+yuanrong-datasystem worker through :class:`YuanrongKVClient`.  Blocking SDK
+calls run on a bounded thread pool, so the L2 controller threads never wait
+for the worker.
+"""
+
+# Future
+from __future__ import annotations
+
+# Standard
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
+import threading
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+    from lmcache.v1.distributed.internal_api import L1MemoryDesc
+    from lmcache.v1.memory_management import MemoryObj
+
+# First Party
+from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.internal_api import L2StoreResult
+from lmcache.v1.distributed.l2_adapters.base import (
+    L2AdapterInterface,
+    L2TaskId,
+)
+from lmcache.v1.distributed.l2_adapters.config import (
+    L2AdapterConfigBase,
+    register_l2_adapter_type,
+)
+from lmcache.v1.distributed.l2_adapters.factory import (
+    register_l2_adapter_factory,
+)
+from lmcache.v1.distributed.l2_adapters.yuanrong_client import (
+    YuanrongKVClient,
+    YuanrongKVClientInterface,
+    object_key_to_yuanrong_key,
+)
+from lmcache.v1.platform import create_event_notifier
+
+logger = init_logger(__name__)
+
+# The SDK runs a call in C++ while holding the GIL, so no other thread of the
+# lmcache server process runs until the call returns. A task is split into
+# calls of at most this many keys and this many payload bytes, and the worker
+# thread releases the GIL between two calls.
+_MAX_KEYS_PER_REQUEST = 1000
+_MAX_BYTES_PER_REQUEST = 32 * 1024 * 1024
+
+
+def _parse_worker_addr(worker_addr: object) -> tuple[str, int]:
+    """Split a worker address into host and port.
+
+    Args:
+        worker_addr: Value of the ``worker_addr`` field.
+
+    Returns:
+        The host and the port. Both are unset, ``("", 0)``, for an empty
+        address, which makes the SDK read ``DATASYSTEM_HOST`` and
+        ``DATASYSTEM_PORT`` from the environment.
+
+    Raises:
+        ValueError: If the address is not a string in ``host:port`` form with
+            a port between 1 and 65535.
+    """
+    if not isinstance(worker_addr, str):
+        raise ValueError(
+            "worker_addr must be a string in host:port form, got "
+            f"{type(worker_addr).__name__}"
+        )
+    if not worker_addr:
+        return "", 0
+    host, separator, port = worker_addr.rpartition(":")
+    if not host or not separator or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError(
+            "worker_addr must be in host:port form with a port between 1 and "
+            f"65535, got {worker_addr!r}"
+        )
+    return host, int(port)
+
+
+def _integer_field(d: dict, name: str, default: int, minimum: int) -> int:
+    """Read an integer field of an adapter spec.
+
+    Args:
+        d: The adapter spec.
+        name: The field name.
+        default: Value returned when the field is absent.
+        minimum: Smallest accepted value.
+
+    Returns:
+        The value of the field.
+
+    Raises:
+        ValueError: If the value is not an integer of at least ``minimum``.
+    """
+    value = d.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"{name} must be an integer of at least {minimum}, got {value!r}"
+        )
+    return value
+
+
+def _non_negative_number_field(d: dict, name: str, default: float) -> float:
+    """Read a non-negative number field of an adapter spec.
+
+    Args:
+        d: The adapter spec.
+        name: The field name.
+        default: Value returned when the field is absent.
+
+    Returns:
+        The value of the field.
+
+    Raises:
+        ValueError: If the value is not a non-negative number.
+    """
+    value = d.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value >= 0:
+        raise ValueError(f"{name} must be a non-negative number, got {value!r}")
+    return float(value)
+
+
+def _split_batch(sizes: Sequence[int]) -> Iterator[tuple[int, int]]:
+    """Split a batch into ranges that each fit into one SDK call.
+
+    A range holds at most ``_MAX_KEYS_PER_REQUEST`` items whose sizes sum to
+    at most ``_MAX_BYTES_PER_REQUEST``. An item that is larger than the byte
+    budget forms a range of its own.
+
+    Args:
+        sizes: Size of each item. Pass zeros for a batch without a payload.
+
+    Yields:
+        ``(start, end)`` of each range.
+    """
+    start = 0
+    payload = 0
+    for index, size in enumerate(sizes):
+        if index > start and (
+            index - start == _MAX_KEYS_PER_REQUEST
+            or payload + size > _MAX_BYTES_PER_REQUEST
+        ):
+            yield start, index
+            start = index
+            payload = 0
+        payload += size
+    if start < len(sizes):
+        yield start, len(sizes)
+
+
+class YuanrongL2AdapterConfig(L2AdapterConfigBase):
+    """Configuration for the yuanrong-datasystem L2 adapter.
+
+    Fields:
+    - ``worker_addr``: ``host:port`` of the yuanrong worker on this node.
+    - ``connect_timeout_ms``: connection timeout of the SDK client.
+    - ``request_timeout_ms``: timeout of one SDK call.
+    - ``num_workers``: worker threads for blocking SDK calls.
+    - ``max_capacity_gb``: capacity used by inherited L2 usage accounting.
+    """
+
+    def __init__(
+        self,
+        worker_addr: str = "",
+        connect_timeout_ms: int = 9000,
+        request_timeout_ms: int = 0,
+        num_workers: int = 4,
+        max_capacity_gb: float = 0.0,
+    ) -> None:
+        self.worker_addr = worker_addr
+        self.connect_timeout_ms = connect_timeout_ms
+        self.request_timeout_ms = request_timeout_ms
+        self.num_workers = num_workers
+        self.max_capacity_gb = max_capacity_gb
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "YuanrongL2AdapterConfig":
+        """Parse a config object from ``--l2-adapter`` JSON.
+
+        Args:
+            d: The adapter spec.
+
+        Returns:
+            The parsed configuration.
+
+        Raises:
+            ValueError: If a field has an invalid value.
+        """
+        worker_addr = d.get("worker_addr", "")
+        _parse_worker_addr(worker_addr)
+        cfg = cls(
+            worker_addr=worker_addr,
+            connect_timeout_ms=_integer_field(d, "connect_timeout_ms", 9000, 1),
+            request_timeout_ms=_integer_field(d, "request_timeout_ms", 0, 0),
+            num_workers=cls._validate_num_workers(d.get("num_workers", 4)),
+            max_capacity_gb=_non_negative_number_field(d, "max_capacity_gb", 0.0),
+        )
+        cfg.eviction_config = cls._parse_eviction_config(d)
+        return cfg
+
+    @classmethod
+    def help(cls) -> str:
+        """Return CLI help text for this adapter type."""
+        return (
+            "Yuanrong Datasystem L2 adapter config fields:\n"
+            "- worker_addr (str): host:port of the yuanrong worker on this node "
+            "(default unset: the SDK reads DATASYSTEM_HOST and DATASYSTEM_PORT)\n"
+            "- connect_timeout_ms (int): connection timeout of the SDK client "
+            "(default 9000)\n"
+            "- request_timeout_ms (int): timeout of one SDK call "
+            "(default 0: use connect_timeout_ms)\n"
+            "- num_workers (int): worker threads for blocking SDK calls "
+            "(default 4)\n"
+            "- max_capacity_gb (float): capacity for get_usage (default 0 = disabled)\n"
+            "- eviction (dict): optional, see L2AdapterConfigBase"
+        )
+
+
+class YuanrongL2Adapter(L2AdapterInterface):
+    """L2 adapter backed by a yuanrong-datasystem worker.
+
+    The lock of a lookup is a reference count in this instance. It keeps the
+    key away from :meth:`delete` and does not pin the object in yuanrong, so a
+    load can still miss a key that the lookup found.
+    """
+
+    def __init__(
+        self,
+        config: YuanrongL2AdapterConfig,
+        kv_client: YuanrongKVClientInterface | None = None,
+    ) -> None:
+        """Create the adapter.
+
+        Args:
+            config: The adapter configuration.
+            kv_client: Client of the yuanrong worker. A new
+                :class:`YuanrongKVClient` is created when omitted.
+
+        Raises:
+            RuntimeError: If the SDK is not installed or the worker cannot be
+                reached.
+        """
+        super().__init__(max_capacity_bytes=int(config.max_capacity_gb * (1024**3)))
+        self._config = config
+        host, port = _parse_worker_addr(config.worker_addr)
+        if kv_client is None:
+            kv_client = YuanrongKVClient(
+                host=host,
+                port=port,
+                connect_timeout_ms=config.connect_timeout_ms,
+                request_timeout_ms=config.request_timeout_ms,
+            )
+        self._kv_client = kv_client
+
+        self._store_efd = create_event_notifier()
+        self._lookup_efd = create_event_notifier()
+        self._load_efd = create_event_notifier()
+
+        self._next_task_id: L2TaskId = 0
+        self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
+        self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
+        self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
+        self._locked_keys: dict[ObjectKey, int] = {}
+        self._key_sizes: dict[ObjectKey, int] = {}
+        self._failed_task_count = 0
+        self._lock = threading.Lock()
+        self._closed = False
+        self._executor = ThreadPoolExecutor(
+            max_workers=config.num_workers,
+            thread_name_prefix="yuanrong-l2",
+        )
+
+        logger.info(
+            "Initialized YuanrongL2Adapter (worker_addr=%s workers=%d)",
+            config.worker_addr or "<from environment>",
+            config.num_workers,
+        )
+
+    def get_store_event_fd(self) -> int:
+        return self._store_efd.fileno()
+
+    def get_lookup_and_lock_event_fd(self) -> int:
+        return self._lookup_efd.fileno()
+
+    def get_load_event_fd(self) -> int:
+        return self._load_efd.fileno()
+
+    def submit_store_task(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> L2TaskId:
+        with self._lock:
+            task_id = self._next_task_id
+            self._next_task_id += 1
+            if not self._enqueue(self._store, list(keys), list(objects), task_id):
+                self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+        return task_id
+
+    def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
+        with self._lock:
+            completed = self._completed_store_tasks
+            self._completed_store_tasks = {}
+        return completed
+
+    def submit_lookup_and_lock_task(
+        self,
+        keys: list[ObjectKey],
+        group_layout_descs: dict[int, MemoryLayoutDesc],
+    ) -> L2TaskId:
+        with self._lock:
+            task_id = self._next_task_id
+            self._next_task_id += 1
+            if not self._enqueue(self._lookup, list(keys), task_id):
+                self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
+        return task_id
+
+    def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
+        with self._lock:
+            return self._completed_lookup_tasks.pop(task_id, None)
+
+    def submit_unlock(self, keys: list[ObjectKey]) -> None:
+        with self._lock:
+            for key in keys:
+                count = self._locked_keys.get(key)
+                if count is None:
+                    continue
+                if count == 1:
+                    del self._locked_keys[key]
+                else:
+                    self._locked_keys[key] = count - 1
+
+    def submit_load_task(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> L2TaskId:
+        with self._lock:
+            task_id = self._next_task_id
+            self._next_task_id += 1
+            if not self._enqueue(self._load, list(keys), list(objects), task_id):
+                self._completed_load_tasks[task_id] = Bitmap(len(keys))
+        return task_id
+
+    def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        with self._lock:
+            return self._completed_load_tasks.pop(task_id, None)
+
+    def get_memory_tags(self) -> MemoryTags:
+        """Return the memory tags of this adapter: remote storage."""
+        return MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+
+    def delete(self, keys: list[ObjectKey]) -> None:
+        """Delete objects from the worker, except the keys that are locked.
+
+        A key that the worker does not report as failed counts as deleted,
+        also when yuanrong had already evicted it.
+
+        Args:
+            keys: The keys of the objects to delete.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            unlocked = [key for key in keys if key not in self._locked_keys]
+        names = [object_key_to_yuanrong_key(key) for key in unlocked]
+
+        deleted_keys: list[ObjectKey] = []
+        deleted_sizes: list[int] = []
+        for start, end in _split_batch([0] * len(unlocked)):
+            try:
+                failed = self._kv_client.delete(names[start:end])
+            except RuntimeError:
+                logger.exception(
+                    "YuanrongL2Adapter failed to delete keys %d to %d of a batch",
+                    start,
+                    end,
+                )
+                continue
+            rejected = set(failed)
+            self._forget_stored(
+                [
+                    key
+                    for key, name in zip(
+                        unlocked[start:end], names[start:end], strict=True
+                    )
+                    if name not in rejected
+                ],
+                deleted_keys,
+                deleted_sizes,
+            )
+        self._notify_keys_deleted(deleted_keys, deleted_sizes)
+
+    def report_status(self) -> dict:
+        usage = self.get_usage()
+        with self._lock:
+            return {
+                "is_healthy": not self._closed,
+                "type": "YuanrongL2Adapter",
+                "worker_addr": self._config.worker_addr,
+                "stored_object_count": len(self._key_sizes),
+                "locked_key_count": len(self._locked_keys),
+                "failed_task_count": self._failed_task_count,
+                "current_size_bytes": usage.total_bytes_used,
+                "max_capacity_bytes": usage.total_capacity_bytes,
+            }
+
+    def close(self) -> None:
+        """Close the adapter after the running tasks have finished.
+
+        Tasks that are still queued are dropped.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        # A running task signals its event fd, so the fds stay open until it ends.
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._store_efd.close()
+        self._lookup_efd.close()
+        self._load_efd.close()
+        logger.info("YuanrongL2Adapter closed")
+
+    def _enqueue(self, work: Callable[..., None], *args: object) -> bool:
+        """Queue ``work(*args)`` on a worker thread.
+
+        The caller holds ``_lock``, so a task is either queued before
+        :meth:`close` shuts the executor down or not at all.
+
+        Args:
+            work: The worker function.
+            *args: Its arguments.
+
+        Returns:
+            ``False`` when the adapter is closed and the task was not queued.
+        """
+        if self._closed:
+            return False
+        self._executor.submit(work, *args)
+        return True
+
+    def _store(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+        task_id: L2TaskId,
+    ) -> None:
+        """Store the objects of one task, record its result and signal the
+        store event fd.
+
+        Args:
+            keys: The keys to store.
+            objects: The objects to store, one per key.
+            task_id: The ID that receives the result.
+        """
+        # The SDK takes the length of a value from the item count of the
+        # buffer, so every object is passed as a view of bytes.
+        values = [memoryview(obj.byte_array).cast("B") for obj in objects]
+        names = [object_key_to_yuanrong_key(key) for key in keys]
+        transferred = 0
+        success = True
+        new_keys: list[ObjectKey] = []
+        new_sizes: list[int] = []
+        try:
+            for start, end in _split_batch([value.nbytes for value in values]):
+                try:
+                    failed = self._kv_client.mset(names[start:end], values[start:end])
+                except RuntimeError:
+                    # Only this call failed. Keys that earlier calls of the
+                    # task stored stay stored.
+                    logger.exception(
+                        "YuanrongL2Adapter store task %d failed to write keys %d to %d",
+                        task_id,
+                        start,
+                        end,
+                    )
+                    success = False
+                    continue
+                rejected = set(failed)
+                accepted = [
+                    (key, value.nbytes)
+                    for key, name, value in zip(
+                        keys[start:end],
+                        names[start:end],
+                        values[start:end],
+                        strict=True,
+                    )
+                    if name not in rejected
+                ]
+                transferred += sum(size for _, size in accepted)
+                success = success and len(accepted) == end - start
+                self._record_stored(accepted, new_keys, new_sizes)
+        except Exception:
+            logger.exception("YuanrongL2Adapter store task %d failed", task_id)
+            success = False
+
+        with self._lock:
+            self._completed_store_tasks[task_id] = L2StoreResult(success, transferred)
+            if not success:
+                self._failed_task_count += 1
+        self._notify_keys_stored(new_keys, new_sizes)
+        self._store_efd.notify()
+
+    def _record_stored(
+        self,
+        accepted: list[tuple[ObjectKey, int]],
+        new_keys: list[ObjectKey],
+        new_sizes: list[int],
+    ) -> None:
+        """Record the size of each stored key that is not counted yet.
+
+        Args:
+            accepted: The keys a call stored, with their byte sizes.
+            new_keys: Appended with the keys that were not counted before.
+            new_sizes: Appended with the size of each appended key.
+        """
+        with self._lock:
+            for key, size in accepted:
+                if key in self._key_sizes:
+                    continue
+                self._key_sizes[key] = size
+                new_keys.append(key)
+                new_sizes.append(size)
+
+    def _lookup(self, keys: list[ObjectKey], task_id: L2TaskId) -> None:
+        """Look up and lock the keys of one task, record the result and
+        signal the lookup event fd.
+
+        Args:
+            keys: The keys to look up.
+            task_id: The ID that receives the result.
+        """
+        bitmap = Bitmap(len(keys))
+        accessed: list[ObjectKey] = []
+        failed = False
+        try:
+            names = [object_key_to_yuanrong_key(key) for key in keys]
+            for start, end in _split_batch([0] * len(keys)):
+                try:
+                    exists = self._kv_client.exist(names[start:end])
+                except RuntimeError:
+                    # The keys of this call stay unlocked and are misses.
+                    logger.exception(
+                        "YuanrongL2Adapter lookup task %d failed to look up "
+                        "keys %d to %d",
+                        task_id,
+                        start,
+                        end,
+                    )
+                    failed = True
+                    continue
+                accessed.extend(
+                    self._lock_found(keys[start:end], exists, bitmap, start)
+                )
+        except Exception:
+            logger.exception("YuanrongL2Adapter lookup task %d failed", task_id)
+            failed = True
+
+        with self._lock:
+            self._completed_lookup_tasks[task_id] = bitmap
+            if failed:
+                self._failed_task_count += 1
+        self._notify_keys_accessed(accessed)
+        self._lookup_efd.notify()
+
+    def _lock_found(
+        self,
+        keys: list[ObjectKey],
+        exists: Sequence[bool],
+        bitmap: Bitmap,
+        offset: int,
+    ) -> list[ObjectKey]:
+        """Count each found key as locked and set its bit.
+
+        Args:
+            keys: The keys of one lookup call.
+            exists: Whether each key exists, in the order of ``keys``.
+            bitmap: The bitmap of the task.
+            offset: Index of ``keys[0]`` in the bitmap.
+
+        Returns:
+            The keys that were found.
+        """
+        found = [key for key, is_found in zip(keys, exists, strict=True) if is_found]
+        with self._lock:
+            for key in found:
+                self._locked_keys[key] = self._locked_keys.get(key, 0) + 1
+        for index, is_found in enumerate(exists):
+            if is_found:
+                bitmap.set(offset + index)
+        return found
+
+    def _load(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+        task_id: L2TaskId,
+    ) -> None:
+        """Load the objects of one task, record the result and signal the
+        load event fd.
+
+        An object is copied into its buffer only when both have the same
+        byte size; any other key is reported as a miss, also a key that
+        yuanrong evicted since the lookup.
+
+        Args:
+            keys: The keys to load.
+            objects: The buffers to load into, one per key.
+            task_id: The ID that receives the result.
+        """
+        bitmap = Bitmap(len(keys))
+        failed = False
+        try:
+            names = [object_key_to_yuanrong_key(key) for key in keys]
+            destinations = [memoryview(obj.byte_array).cast("B") for obj in objects]
+            for start, end in _split_batch([len(dst) for dst in destinations]):
+                try:
+                    values = self._kv_client.get(names[start:end])
+                except RuntimeError:
+                    logger.exception(
+                        "YuanrongL2Adapter load task %d failed to read keys %d to %d",
+                        task_id,
+                        start,
+                        end,
+                    )
+                    failed = True
+                    continue
+                for index, value in enumerate(values, start=start):
+                    if value is None:
+                        continue
+                    if value.nbytes != len(destinations[index]):
+                        logger.warning(
+                            "YuanrongL2Adapter load task %d: object %s has %d bytes, "
+                            "the buffer has %d bytes; reporting a miss",
+                            task_id,
+                            names[index],
+                            value.nbytes,
+                            len(destinations[index]),
+                        )
+                        continue
+                    destinations[index][:] = value.cast("B")
+                    bitmap.set(index)
+        except Exception:
+            logger.exception("YuanrongL2Adapter load task %d failed", task_id)
+            failed = True
+
+        with self._lock:
+            self._completed_load_tasks[task_id] = bitmap
+            if failed:
+                self._failed_task_count += 1
+        self._load_efd.notify()
+
+    def _forget_stored(
+        self,
+        keys: list[ObjectKey],
+        deleted_keys: list[ObjectKey],
+        deleted_sizes: list[int],
+    ) -> None:
+        """Drop the recorded size of deleted keys.
+
+        A key this instance never stored has the size 0.
+
+        Args:
+            keys: The keys a delete call removed.
+            deleted_keys: Appended with ``keys``.
+            deleted_sizes: Appended with the recorded size of each key.
+        """
+        with self._lock:
+            for key in keys:
+                deleted_keys.append(key)
+                deleted_sizes.append(self._key_sizes.pop(key, 0))
+
+
+register_l2_adapter_type("yuanrong", YuanrongL2AdapterConfig)
+
+
+def _create_yuanrong_l2_adapter(
+    config: L2AdapterConfigBase,
+    l1_memory_desc: L1MemoryDesc | None = None,
+) -> L2AdapterInterface:
+    """Create a yuanrong L2 adapter from registry config."""
+    return YuanrongL2Adapter(config)  # type: ignore[arg-type]
+
+
+register_l2_adapter_factory("yuanrong", _create_yuanrong_l2_adapter)

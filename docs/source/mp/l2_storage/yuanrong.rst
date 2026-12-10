@@ -1,0 +1,104 @@
+Yuanrong Datasystem
+===================
+
+An L2 adapter that stores KV cache objects in a
+`yuanrong-datasystem <https://pypi.org/project/openyuanrong-datasystem/>`_
+worker through the host-memory ``KVClient`` of its Python SDK
+(``yr.datasystem``).  Blocking SDK calls run on a bounded thread pool, so
+the L2 controller threads never wait on the yuanrong worker.
+
+Use it when several LMCache instances should share one in-memory KV pool,
+for example prefill and decode nodes that run on different accelerators:
+the prefill instance stores a chunk and the decode instance loads it
+instead of recomputing the prefix.
+
+**Prerequisites:**
+
+- Install the SDK in the Python environment of the ``lmcache server``
+  process on every node that uses the adapter: ``pip install
+  openyuanrong-datasystem``.
+- Run one yuanrong worker on every node and one coordinator (or an etcd
+  service) that all workers can reach.  ``worker_addr`` must equal the
+  ``--worker_address`` of the local worker.
+
+.. code-block:: bash
+
+    # Once, on the coordinator node
+    dscli start -c --coordinator_address "${COORDINATOR_IP}:31511"
+
+    # On every worker node
+    dscli start -w \
+      --worker_address "${WORKER_IP}:31501" \
+      --coordinator_address "${COORDINATOR_IP}:31511" \
+      --shared_memory_size_mb 40960
+
+- Instances that share objects must produce the same keys: use the same
+  model name string, tensor-parallel size, ``--chunk-size``, block size
+  and KV dtype on all of them.  Their ``--hash-algorithm`` must also be
+  the same; the default ``blake3`` gives the same chunk hashes on every
+  node.  ``PYTHONHASHSEED`` matters only when a server falls back to the
+  builtin hash, for example with ``--hash-algorithm builtin``.  The
+  server logs a warning about ``PYTHONHASHSEED`` in that case, and all
+  nodes then need the same value.
+
+**Required fields:**
+
+None.  With no type-specific field the adapter connects to the worker
+named by the ``DATASYSTEM_HOST`` and ``DATASYSTEM_PORT`` environment
+variables.
+
+**Optional fields:**
+
+- ``worker_addr`` (string): ``host:port`` of the yuanrong worker on this
+  node, for example ``"10.0.0.1:31501"``.
+- ``connect_timeout_ms`` (int, default ``9000``): Connection timeout of
+  the SDK client.  It is also the request timeout when
+  ``request_timeout_ms`` is ``0``.
+- ``request_timeout_ms`` (int, default ``0``): Timeout of one SDK call.
+  ``0`` makes the SDK use ``connect_timeout_ms``.
+- ``num_workers`` (int, default ``4``): Number of worker threads that run
+  SDK calls.
+- ``max_capacity_gb`` (float, default ``0.0``): Aggregate capacity used by
+  ``get_usage()``.  A value of ``0`` disables usage-based eviction.
+- ``shared`` (bool, default ``false``): Set ``true`` when several
+  instances use the same pool.
+- ``eviction`` (dict): Optional eviction policy, see
+  ``L2AdapterConfigBase``.
+
+**Configuration example:**
+
+.. code-block:: bash
+
+    lmcache server --port 6555 --http-port 8090 \
+      --l1-size-gb 100 --eviction-policy LRU --chunk-size 256 \
+      --l2-adapter '{"type": "yuanrong", "worker_addr": "10.0.0.1:31501", "shared": true}'
+
+The same ``--l2-adapter`` object goes into ``lmcache.mp.autostart.server_args``
+when vLLM starts the LMCache server itself.
+
+**Behavior:**
+
+- Objects are written with yuanrong's evictable in-memory mode, so the
+  worker evicts them when its memory is full.  LMCache is not told about
+  such evictions: ``get_usage()`` only counts what this instance wrote.
+  Leave ``max_capacity_gb`` at ``0`` for a shared pool and let yuanrong
+  manage its capacity.
+- A load reports a key as a miss when yuanrong no longer has it, for
+  example because the worker evicted it after the lookup. An object whose
+  byte size differs from the L1 buffer is not copied; the adapter logs the
+  size mismatch and reports a miss.
+- ``GET /status`` lists the adapter under ``storage_manager.l2_adapters``
+  with its ``worker_addr``, ``stored_object_count`` and
+  ``failed_task_count``. The last counter never resets; a value that grows
+  during a run means the yuanrong worker rejected or could not serve
+  operations.
+
+.. note::
+
+   The yuanrong SDK runs each call in C++ while holding the GIL, so no
+   other Python thread in the ``lmcache server`` process runs until the
+   call returns. The adapter keeps each call small (at most 1000 keys and
+   32 MiB of payload), so a call to a healthy worker is as short as a
+   memory copy. A call to an unreachable worker blocks for up to
+   ``request_timeout_ms``. If the server logs show long stalls while a
+   worker is down, lower ``request_timeout_ms`` (for example to ``1000``).
