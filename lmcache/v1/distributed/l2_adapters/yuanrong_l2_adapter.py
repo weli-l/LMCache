@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
     from lmcache.v1.memory_management import MemoryObj
 
+# Third Party
+import numpy as np
+
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
@@ -744,6 +747,10 @@ class YuanrongL2Adapter(L2AdapterInterface):
         try:
             names = [object_key_to_yuanrong_key(key) for key in keys]
             destinations = [memoryview(obj.byte_array).cast("B") for obj in objects]
+            destination_arrays = [
+                np.frombuffer(destination, dtype=np.uint8)
+                for destination in destinations
+            ]
             sizes = [len(dst) for dst in destinations]
             for start, end in _split_batch(sizes):
                 call_bytes = sum(sizes[start:end])
@@ -781,7 +788,13 @@ class YuanrongL2Adapter(L2AdapterInterface):
                             len(destinations[index]),
                         )
                         continue
-                    destinations[index][:] = value.cast("B")
+                    # np.copyto releases the GIL during the copy, unlike a
+                    # memoryview slice assignment, so other server threads
+                    # keep running while large objects are copied.
+                    np.copyto(
+                        destination_arrays[index],
+                        np.frombuffer(value.cast("B"), dtype=np.uint8),
+                    )
                     bitmap.set(index)
         except Exception:
             logger.exception("YuanrongL2Adapter load task %d failed", task_id)
