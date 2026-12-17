@@ -195,6 +195,25 @@ both kinds of lines and prints per-operation count, average, percentiles
 and throughput; `--json` prints the same summary as JSON.  The tool also
 parses the Mooncake and Memcache backend lines of vLLM-Ascend logs.
 
+The tool reads the finer-grained multiprocess timings too, so one log
+shows whether a request waits in the engine, in the engine/server RPC, or
+in the server transfer:
+
+| Log line | Emitted |
+|---|---|
+| `LMCacheMP lookup took %.3f ms (hit_tokens=%d, lookup_rpc %.3f ms, status_rpc %.3f ms in %d calls), request_id=%s` | once per finalized scheduler lookup (resolved, timed out or closed) |
+| `LMCacheMP %s RPC took %.3f ms, request_id=%s` | once per engine store or retrieve RPC round trip (`store` / `retrieve`) |
+| `LMCacheMP retrieve finished in %.3f ms, request_id=%s` | once per retrieve, from submit until the worker observes completion |
+| `Retrieved %d tokens in %.3f seconds (l1_read %.3f ms, h2d %.3f ms, other %.3f ms), bytes=%d` | once per server retrieve; `l1_read` is the storage read, `h2d` the H2D enqueue time, `other` the remainder |
+| `Prefetch request completed (L1+L2): %d/%d retained keys (%d L1, %d L2) in %.1f ms (external_request_id=%s, prefetch_request_id=%d)` | once per server prefetch |
+
+The server retrieve `h2d` time is the time to enqueue the asynchronous
+device copies; actual device completion shows up in the engine-side
+retrieve wait.  All these lines are INFO and add only timestamp reads
+around existing calls.  The tool prints them as the lookup, engine RPC /
+retrieve wait, server retrieve and server prefetch tables (JSON keys
+`lookup`, `connector`, `server_retrieve`, `server_prefetch`).
+
 ## Error model
 
 The SDK reports a failed call as `RuntimeError`. Each task handles its

@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import Any, Callable, ClassVar, cast
 from unittest.mock import MagicMock
 import gc
+import logging
 import os
 import queue
 import threading
@@ -1270,6 +1271,48 @@ def test_retrieve_keeps_event_until_future_finishes(fake_adapter):
     transfer_ctx.reset_mock()
     gc.collect()
     assert event_ref() is None
+
+
+@pytest.mark.parametrize("lazy_offload", [False, True])
+def test_retrieve_logs_engine_observed_wait(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch, lazy_offload: bool
+) -> None:
+    """A finished retrieve logs its time from submit to observed completion."""
+    adapter, _send_mock, _ = fake_adapter
+    adapter.lazy_offload = lazy_offload
+    monkeypatch.setattr(adapter, "_ensure_heartbeat_started", lambda: None)
+    adapter.kv_caches = _cuda_kv_caches()
+    retrieve_future = MagicMock(name="retrieve_future")
+    retrieve_future.query.return_value = True
+    retrieve_future.result.return_value = True
+    transfer_ctx = MagicMock()
+    transfer_ctx.submit_retrieve.return_value = retrieve_future
+    adapter.transfer_ctx = transfer_ctx
+    now = [10.0]
+    monkeypatch.setattr(adapter_mod.time, "monotonic", lambda: now[0])
+    messages: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Handler()
+    logger = logging.getLogger(adapter_mod.__name__)
+    original_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        adapter.submit_retrieve_request("req-1", _op([[0]]), None)
+        now[0] = 10.25
+        if lazy_offload:
+            adapter.get_finished_with_lazy_offload()
+        else:
+            adapter.get_finished(set())
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+
+    assert messages == ["LMCacheMP retrieve finished in 250.000 ms, request_id=req-1"]
 
 
 @pytest.mark.parametrize("lazy_offload", [False, True])

@@ -7,8 +7,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from math import lcm
 from typing import Any, Callable, Protocol, cast
+import functools
 import os
 import threading
+import time
 
 # Third Party
 import torch
@@ -255,6 +257,20 @@ def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
     if not kv_caches:
         raise ValueError("Transfer requires at least one KV cache")
     return get_device(next(iter(kv_caches.values())))
+
+
+def _log_transfer_rpc(
+    future: MessagingFuture[Any],
+    *,
+    op: str,
+    request_id: str,
+    started_at: float,
+) -> None:
+    """Log the engine-observed round trip time of a store or retrieve RPC."""
+    elapsed_ms = (time.perf_counter() - started_at) * 1000
+    logger.info(
+        "LMCacheMP %s RPC took %.3f ms, request_id=%s", op, elapsed_ms, request_id
+    )
 
 
 class TransferContext(ABC):
@@ -691,7 +707,7 @@ class LMCacheDrivenTransferContext(TransferContext):
 
     def submit_store(
         self,
-        _request_id: str,
+        request_id: str,
         key: Any,
         kv_caches: dict[str, torch.Tensor],
         block_ids: list[list[int]],
@@ -701,7 +717,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         """Submit a handle-based store ordered by ``event``.
 
         Args:
-            _request_id: External request identifier (unused by this transport).
+            request_id: External request identifier, logged with the RPC time.
             key: LMCache key for the store range.
             _kv_caches: Worker KV-cache tensors accepted for interface
                 consistency; the registered device is reused.
@@ -724,9 +740,19 @@ class LMCacheDrivenTransferContext(TransferContext):
         if event is None:
             raise RuntimeError("LMCache-driven transfer requires an IPC event.")
         event_ipc_handle = self._event_backend.export_event(event, self._device)
-        future = self._req_client.store(
+        started_at = time.perf_counter()
+        raw_future = self._req_client.store(
             key, self._instance_id, block_ids, event_ipc_handle
-        ).to_device_future(
+        )
+        raw_future.add_done_callback(
+            functools.partial(
+                _log_transfer_rpc,
+                op="store",
+                request_id=request_id,
+                started_at=started_at,
+            )
+        )
+        future = raw_future.to_device_future(
             device=self._device,
             event_backend=self._event_backend,
         )
@@ -761,7 +787,7 @@ class LMCacheDrivenTransferContext(TransferContext):
 
     def submit_retrieve(
         self,
-        _request_id: str,
+        request_id: str,
         key: Any,
         _kv_caches: dict[str, torch.Tensor],
         block_ids: list[list[int]],
@@ -772,7 +798,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         """Submit a handle-based retrieve ordered by ``event``.
 
         Args:
-            _request_id: External request identifier (unused by this transport).
+            request_id: External request identifier, logged with the RPC time.
             key: LMCache key for the retrieve range.
             _kv_caches: Worker KV-cache tensors accepted for interface
                 consistency; the registered device is reused.
@@ -796,13 +822,23 @@ class LMCacheDrivenTransferContext(TransferContext):
         if event is None:
             raise RuntimeError("LMCache-driven transfer requires an IPC event.")
         event_ipc_handle = self._event_backend.export_event(event, self._device)
-        return self._req_client.retrieve(
+        started_at = time.perf_counter()
+        raw_future = self._req_client.retrieve(
             key,
             self._instance_id,
             block_ids,
             event_ipc_handle,
             skip_first_n_tokens,
-        ).to_device_future(
+        )
+        raw_future.add_done_callback(
+            functools.partial(
+                _log_transfer_rpc,
+                op="retrieve",
+                request_id=request_id,
+                started_at=started_at,
+            )
+        )
+        return raw_future.to_device_future(
             device=self._device,
             event_backend=self._event_backend,
         )

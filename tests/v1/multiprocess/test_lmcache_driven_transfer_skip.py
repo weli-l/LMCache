@@ -12,6 +12,7 @@
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, call
+import logging
 
 # Third Party
 import pytest
@@ -633,6 +634,60 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     assert read_calls == [["g0u", "g1u"]]
     assert transfer_calls == []
     assert unfull_transfers == [0, 1]
+
+
+def test_retrieve_logs_l1_read_h2d_and_other_time(monkeypatch):
+    module, _read_calls, _transfer_calls = _make_module(
+        monkeypatch, 2, num_chunks_in_sw=[-1]
+    )
+    clock = [0.0]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    storage_manager = module.context.storage_manager
+    original_read = storage_manager.unsafe_read.side_effect
+
+    def timed_read(keys, l1_owners=None):
+        clock[0] += 0.125
+        return original_read(keys, l1_owners=l1_owners)
+
+    storage_manager.unsafe_read.side_effect = timed_read
+    entry = module.get_and_touch_context_entry(1)
+    cache_context = entry.cache_context
+    original_transfer = cache_context.transfer_object_group.side_effect
+
+    def timed_transfer(*args, **kwargs):
+        clock[0] += 0.25
+        return original_transfer(*args, **kwargs)
+
+    cache_context.transfer_object_group.side_effect = timed_transfer
+    messages: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Handler()
+    logger = logging.getLogger(mod.__name__)
+    original_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        _handle, ok = module.retrieve(
+            key=SimpleNamespace(
+                request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            ),
+            instance_id=1,
+            gpu_block_ids=[[1, 2]],
+            event_ipc_handle=b"x",
+        )
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+
+    assert ok is True
+    assert messages == [
+        "Retrieved 512 tokens in 0.375 seconds "
+        "(l1_read 125.000 ms, h2d 250.000 ms, other 0.000 ms), bytes=20"
+    ]
 
 
 def _no_unfull(chunk_size: int) -> bool:

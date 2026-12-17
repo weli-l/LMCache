@@ -3,8 +3,9 @@
 
 # Standard
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, cast
+import logging
 import random
 import threading
 import time
@@ -480,3 +481,90 @@ def test_concurrent_replies_keep_one_query_in_flight_per_server() -> None:
     assert state.get_result() == 3 * TOKENS_PER_CHUNK
     assert [len(client.frees) for client in clients] == [1, 0, 1, 0]
     assert not any(client.violations for client in clients)
+
+
+class _RecordingHandler(logging.Handler):
+    """Collect messages emitted on the module logger."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.fixture
+def lookup_logs() -> Iterator[list[str]]:
+    """Messages the lookup state logs during the test."""
+    handler = _RecordingHandler()
+    logger = logging.getLogger("lmcache.integration.vllm.mp_lookup_state")
+    original_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        yield handler.messages
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+
+
+def test_lookup_logs_engine_time_and_rpc_time_when_resolved(
+    clock: list[float], lookup_logs: list[str]
+) -> None:
+    state, (first, second) = make_state(2)
+    state.submit()
+    clock[0] = 100.5
+    first.lookups[0].set_result(None)
+    clock[0] = 101.0
+    second.lookups[0].set_result(None)
+    clock[0] = 101.25
+    first.queries[0].set_result(None)
+    assert state.on_scheduler_check() == []
+    clock[0] = 102.0
+    first.queries[1].set_result(64)
+    clock[0] = 102.25
+    second.queries[0].set_result(64)
+
+    assert state.get_result() == 64
+    assert lookup_logs == [
+        "LMCacheMP lookup took 2250.000 ms (hit_tokens=64, "
+        "lookup_rpc 1500.000 ms, status_rpc 2750.000 ms in 3 calls), "
+        "request_id=r"
+    ]
+
+
+def test_lookup_logs_timeout_with_zero_hit_tokens(
+    clock: list[float], lookup_logs: list[str]
+) -> None:
+    state, (client,) = make_state(timeout=5)
+    state.submit()
+    clock[0] = 102.0
+    client.lookups[0].set_result(None)
+    clock[0] = 107.0
+    assert state.on_scheduler_check() == ["s0"]
+    assert state.get_result() == 0
+    assert state.on_scheduler_check() == []
+    state.close()
+
+    assert lookup_logs == [
+        "LMCacheMP lookup took 7000.000 ms (hit_tokens=0, "
+        "lookup_rpc 2000.000 ms, status_rpc 0.000 ms in 0 calls), "
+        "request_id=r"
+    ]
+
+
+def test_lookup_logs_on_close_before_resolution(
+    clock: list[float], lookup_logs: list[str]
+) -> None:
+    state, (client,) = make_state()
+    state.submit()
+    clock[0] = 100.25
+    state.close()
+    assert state.get_result() == 0
+
+    assert lookup_logs == [
+        "LMCacheMP lookup took 250.000 ms (hit_tokens=0, "
+        "lookup_rpc 0.000 ms, status_rpc 0.000 ms in 0 calls), "
+        "request_id=r"
+    ]

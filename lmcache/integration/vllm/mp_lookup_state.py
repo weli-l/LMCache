@@ -58,6 +58,9 @@ class _Server:
     """``time.monotonic()`` deadline of the RPC in flight, counted from when it
     was sent."""
 
+    rpc_started_at: float = 0.0
+    """``time.monotonic()`` when the RPC in flight was sent."""
+
     scheduler_checked: bool = False
     """Whether a scheduler check ran since the QUERY_PREFETCH_STATUS in flight
     was sent."""
@@ -130,18 +133,28 @@ class LookupState:
         # Matched token count; None until final, then never changes.
         self._result: int | None = None
 
+        # Timing of the lookup, logged once when the result becomes final.
+        self._submitted_at: float | None = None
+        self._lookup_rpc_ms = 0.0
+        self._status_rpc_ms = 0.0
+        self._status_calls = 0
+        self._timing_logged = False
+
         # Guards ``_servers`` and ``_result``; every send happens under it.
         self._lock = threading.Lock()
 
     def submit(self) -> None:
         """Send LOOKUP to every server."""
-        deadline = time.monotonic() + self._timeout
+        now = time.monotonic()
+        deadline = now + self._timeout
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
+            self._submitted_at = now
             for url, server in self._servers.items():
                 future = server.client.lookup(self._key, self._tp_size)
                 server.future = future
                 server.deadline = deadline
+                server.rpc_started_at = now
                 sent_lookups.append((url, future))
 
         for url, future in sent_lookups:
@@ -152,6 +165,7 @@ class LookupState:
         with self._lock:
             if self._result is None:
                 self._result = 0
+                self._maybe_log_lookup_timing()
 
     def drain(self) -> str | None:
         """Close, then wait for the LOOKUP and QUERY_PREFETCH_STATUS RPCs
@@ -277,6 +291,7 @@ class LookupState:
                 self._servers[url].future = None
             if expired_urls:
                 self._result = 0
+                self._maybe_log_lookup_timing()
 
         self._add_query_prefetch_status_callbacks(sent_queries)
         return expired_urls
@@ -314,6 +329,7 @@ class LookupState:
         self, url: str, server: _Server, future: _RpcFuture
     ) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Send QUERY_PREFETCH_STATUS after the LOOKUP; caller holds the lock."""
+        self._lookup_rpc_ms += (time.monotonic() - server.rpc_started_at) * 1000
         if future.exception_ is not None:
             logger.warning(
                 "LOOKUP for request %s to %s failed: %s; querying its status anyway",
@@ -329,6 +345,8 @@ class LookupState:
     ) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Resolve the server or re-query it after a QUERY_PREFETCH_STATUS
         reply; caller holds the lock."""
+        self._status_rpc_ms += (time.monotonic() - server.rpc_started_at) * 1000
+        self._status_calls += 1
         if future.exception_ is not None:
             logger.warning(
                 "QUERY_PREFETCH_STATUS for request %s to %s failed: %s; re-querying",
@@ -356,10 +374,12 @@ class LookupState:
         self, url: str, server: _Server
     ) -> tuple[str, _QueryPrefetchStatusFuture]:
         """Send QUERY_PREFETCH_STATUS to one server; caller holds the lock."""
+        now = time.monotonic()
         future = server.client.query_prefetch_status(self._key.request_id)
         server.phase = _Phase.QUERY_PREFETCH_STATUS_IN_FLIGHT
         server.future = future
-        server.deadline = time.monotonic() + self._timeout
+        server.deadline = now + self._timeout
+        server.rpc_started_at = now
         server.scheduler_checked = False
         return url, future
 
@@ -399,6 +419,7 @@ class LookupState:
                 server.client.free_lookup_locks(tail_key, self._tp_size)
 
         self._result = common_tokens
+        self._maybe_log_lookup_timing()
 
     def _get_expired_servers(self, now: float) -> list[str]:
         """Return the servers whose LOOKUP or QUERY_PREFETCH_STATUS is still
@@ -420,3 +441,23 @@ class LookupState:
             future.add_done_callback(
                 functools.partial(self.on_query_prefetch_status_finished, url)
             )
+
+    def _maybe_log_lookup_timing(self) -> None:
+        """Log the lookup time and RPC times once the result is final; caller
+        holds the lock."""
+        if self._result is None or self._timing_logged:
+            return
+        self._timing_logged = True
+        elapsed_ms = 0.0
+        if self._submitted_at is not None:
+            elapsed_ms = (time.monotonic() - self._submitted_at) * 1000
+        logger.info(
+            "LMCacheMP lookup took %.3f ms (hit_tokens=%d, lookup_rpc %.3f ms, "
+            "status_rpc %.3f ms in %d calls), request_id=%s",
+            elapsed_ms,
+            self._result,
+            self._lookup_rpc_ms,
+            self._status_rpc_ms,
+            self._status_calls,
+            self._key.request_id,
+        )

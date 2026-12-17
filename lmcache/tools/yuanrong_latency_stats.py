@@ -5,7 +5,9 @@ The yuanrong L2 adapter logs the time of each yuanrong SDK call and of each
 adapter task, split into queue, data-system and LMCache time.  The
 AscendStoreConnector backends of vLLM-Ascend log the same ``<Backend> <op>
 took ...`` lines, so the same tool reads the logs of both stacks and its SDK
-call groups can be compared directly.
+call groups can be compared directly.  The tool also reads the multiprocess
+engine lookup, RPC and retrieve-wait lines plus the LMCache server retrieve
+and prefetch lines, which split a request into engine, RPC and server time.
 
 Usage::
 
@@ -41,8 +43,50 @@ TASK_TIMING_PATTERN = re.compile(
     r"(?:,\s+bytes=(?P<bytes>\d+))?"
 )
 
+LOOKUP_TIMING_PATTERN = re.compile(
+    r"LMCacheMP\s+lookup\s+took\s+(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms\s+"
+    r"\(hit_tokens=(?P<hit_tokens>\d+),\s+"
+    r"lookup_rpc\s+(?P<lookup_rpc_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"status_rpc\s+(?P<status_rpc_ms>\d+(?:\.\d+)?)\s+ms\s+in\s+"
+    r"(?P<status_calls>\d+)\s+calls\)"
+)
+
+CONNECTOR_RPC_TIMING_PATTERN = re.compile(
+    r"LMCacheMP\s+(?P<op>retrieve|store)\s+RPC\s+took\s+"
+    r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms"
+)
+
+RETRIEVE_FINISHED_PATTERN = re.compile(
+    r"LMCacheMP\s+retrieve\s+finished\s+in\s+"
+    r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms"
+)
+
+RETRIEVE_TIMING_PATTERN = re.compile(
+    r"Retrieved\s+(?P<tokens>\d+)\s+tokens\s+in\s+"
+    r"(?P<elapsed_s>\d+(?:\.\d+)?)\s+seconds\s+"
+    r"\(l1_read\s+(?P<l1_read_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"h2d\s+(?P<h2d_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"other\s+(?P<other_ms>\d+(?:\.\d+)?)\s+ms\),\s+"
+    r"bytes=(?P<bytes>\d+)"
+)
+
+PREFETCH_TIMING_PATTERN = re.compile(
+    r"Prefetch request completed \(L1\+L2\):\s+"
+    r"(?P<keys>\d+)/(?P<requested_keys>\d+)\s+retained keys\s+"
+    r"\((?P<l1_keys>\d+)\s+L1,\s+(?P<l2_keys>\d+)\s+L2\)\s+in\s+"
+    r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms"
+)
+
 BYTES_PER_MB = 1000 * 1000
 TASK_GROUP_PREFIX = "YuanrongL2Adapter/"
+LOOKUP_GROUP = "LMCacheMP/lookup"
+CONNECTOR_GROUPS = (
+    "LMCacheMP/retrieve_rpc",
+    "LMCacheMP/store_rpc",
+    "LMCacheMP/retrieve",
+)
+SERVER_RETRIEVE_GROUP = "LMCacheServer/retrieve"
+SERVER_PREFETCH_GROUP = "LMCacheServer/prefetch"
 _SDK_COLUMNS = (
     "count",
     "avg_ms",
@@ -67,6 +111,47 @@ _TASK_COLUMNS = (
     "avg_lmcache_ms",
     "total_mb",
     "throughput_mb_s",
+)
+_LOOKUP_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "avg_hit_tokens",
+    "avg_lookup_rpc_ms",
+    "avg_status_rpc_ms",
+    "avg_status_calls",
+)
+_RETRIEVE_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "avg_l1_read_ms",
+    "avg_h2d_ms",
+    "avg_other_ms",
+    "avg_tokens",
+    "total_mb",
+    "throughput_mb_s",
+)
+_PREFETCH_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "avg_keys",
+    "avg_requested_keys",
+    "avg_l1_keys",
+    "avg_l2_keys",
 )
 
 
@@ -108,10 +193,67 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
         Records keyed by ``<name>/<op>``: SDK calls as ``Yuanrong/exists``,
         ``Yuanrong/load_kvc`` and ``Yuanrong/store_kvc`` (also for the
         Mooncake and Memcache backends), adapter tasks as
-        ``YuanrongL2Adapter/lookup``, ``/load`` and ``/store``.
+        ``YuanrongL2Adapter/lookup``, ``/load`` and ``/store``, engine
+        timings as ``LMCacheMP/lookup``, ``/retrieve_rpc``, ``/store_rpc``
+        and ``/retrieve``, and server timings as ``LMCacheServer/retrieve``
+        and ``/prefetch``.
     """
     records: dict[str, list[dict[str, int | float]]] = defaultdict(list)
     for line in lines:
+        lookup_match = LOOKUP_TIMING_PATTERN.search(line)
+        if lookup_match is not None:
+            records[LOOKUP_GROUP].append(
+                {
+                    "elapsed_ms": float(lookup_match.group("elapsed_ms")),
+                    "hit_tokens": int(lookup_match.group("hit_tokens")),
+                    "lookup_rpc_ms": float(lookup_match.group("lookup_rpc_ms")),
+                    "status_rpc_ms": float(lookup_match.group("status_rpc_ms")),
+                    "status_calls": int(lookup_match.group("status_calls")),
+                }
+            )
+            continue
+
+        connector_match = CONNECTOR_RPC_TIMING_PATTERN.search(line)
+        if connector_match is not None:
+            records[
+                group_key("LMCacheMP", f"{connector_match.group('op')}_rpc")
+            ].append({"elapsed_ms": float(connector_match.group("elapsed_ms"))})
+            continue
+
+        retrieve_finished_match = RETRIEVE_FINISHED_PATTERN.search(line)
+        if retrieve_finished_match is not None:
+            records[group_key("LMCacheMP", "retrieve")].append(
+                {"elapsed_ms": float(retrieve_finished_match.group("elapsed_ms"))}
+            )
+            continue
+
+        retrieve_match = RETRIEVE_TIMING_PATTERN.search(line)
+        if retrieve_match is not None:
+            records[SERVER_RETRIEVE_GROUP].append(
+                {
+                    "elapsed_ms": float(retrieve_match.group("elapsed_s")) * 1000,
+                    "l1_read_ms": float(retrieve_match.group("l1_read_ms")),
+                    "h2d_ms": float(retrieve_match.group("h2d_ms")),
+                    "other_ms": float(retrieve_match.group("other_ms")),
+                    "tokens": int(retrieve_match.group("tokens")),
+                    "bytes": int(retrieve_match.group("bytes")),
+                }
+            )
+            continue
+
+        prefetch_match = PREFETCH_TIMING_PATTERN.search(line)
+        if prefetch_match is not None:
+            records[SERVER_PREFETCH_GROUP].append(
+                {
+                    "elapsed_ms": float(prefetch_match.group("elapsed_ms")),
+                    "keys": int(prefetch_match.group("keys")),
+                    "requested_keys": int(prefetch_match.group("requested_keys")),
+                    "l1_keys": int(prefetch_match.group("l1_keys")),
+                    "l2_keys": int(prefetch_match.group("l2_keys")),
+                }
+            )
+            continue
+
         task_match = TASK_TIMING_PATTERN.search(line)
         if task_match is not None:
             record: dict[str, int | float] = {
@@ -174,16 +316,24 @@ def summarize(records: list[dict[str, int | float]]) -> dict[str, int | float]:
     }
 
 
+def summarize_parts(
+    records: list[dict[str, int | float]],
+    fields: Sequence[str],
+) -> dict[str, int | float]:
+    """Summarize records, adding the average of each listed field."""
+    summary = summarize(records)
+    count = len(records)
+    for name in fields:
+        total = sum(float(record[name]) for record in records)
+        summary[f"avg_{name}"] = total / count if count else 0.0
+    return summary
+
+
 def summarize_tasks(
     records: list[dict[str, int | float]],
 ) -> dict[str, int | float]:
     """Summarize adapter task records, adding the average of each time part."""
-    summary = summarize(records)
-    count = len(records)
-    for name in ("queue_ms", "data_system_ms", "lmcache_ms"):
-        total = sum(float(record[name]) for record in records)
-        summary[f"avg_{name}"] = total / count if count else 0.0
-    return summary
+    return summarize_parts(records, ("queue_ms", "data_system_ms", "lmcache_ms"))
 
 
 def merge_records(
@@ -256,8 +406,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line tool and return its exit code."""
     parser = argparse.ArgumentParser(
         description=(
-            "Summarize Yuanrong SDK call, YuanrongL2Adapter task and "
-            "AscendStoreConnector backend latency from service logs."
+            "Summarize Yuanrong SDK call, YuanrongL2Adapter task, "
+            "AscendStoreConnector backend, multiprocess engine lookup/RPC/"
+            "retrieve-wait and LMCache server retrieve/prefetch latency "
+            "from service logs."
         )
     )
     parser.add_argument(
@@ -278,15 +430,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("No KVC timing records found.", file=sys.stderr)
         return 1
 
+    lookup_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group == LOOKUP_GROUP
+    }
+    connector_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group in CONNECTOR_GROUPS
+    }
+    server_retrieve_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group == SERVER_RETRIEVE_GROUP
+    }
+    server_prefetch_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group == SERVER_PREFETCH_GROUP
+    }
+    other_groups = (
+        set(records_by_group)
+        - {LOOKUP_GROUP, SERVER_RETRIEVE_GROUP, SERVER_PREFETCH_GROUP}
+        - set(CONNECTOR_GROUPS)
+    )
     sdk_records = {
         group: records
         for group, records in sorted(records_by_group.items())
-        if not group.startswith(TASK_GROUP_PREFIX)
+        if group in other_groups and not group.startswith(TASK_GROUP_PREFIX)
     }
     task_records = {
         group: records
         for group, records in sorted(records_by_group.items())
-        if group.startswith(TASK_GROUP_PREFIX)
+        if group in other_groups and group.startswith(TASK_GROUP_PREFIX)
     }
 
     sdk_summaries: dict[str, dict[str, int | float]] = {
@@ -299,11 +476,60 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     if task_records:
         task_summaries["overall"] = summarize_tasks(merge_records(task_records))
+    lookup_fields = (
+        "hit_tokens",
+        "lookup_rpc_ms",
+        "status_rpc_ms",
+        "status_calls",
+    )
+    lookup_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_parts(records, lookup_fields)
+        for group, records in lookup_records.items()
+    }
+    if lookup_records:
+        lookup_summaries["overall"] = summarize_parts(
+            merge_records(lookup_records), lookup_fields
+        )
+    connector_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize(records) for group, records in connector_records.items()
+    }
+    if connector_records:
+        connector_summaries["overall"] = summarize(merge_records(connector_records))
+    server_retrieve_fields = ("l1_read_ms", "h2d_ms", "other_ms", "tokens")
+    server_retrieve_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_parts(records, server_retrieve_fields)
+        for group, records in server_retrieve_records.items()
+    }
+    if server_retrieve_records:
+        server_retrieve_summaries["overall"] = summarize_parts(
+            merge_records(server_retrieve_records), server_retrieve_fields
+        )
+    server_prefetch_fields = (
+        "keys",
+        "requested_keys",
+        "l1_keys",
+        "l2_keys",
+    )
+    server_prefetch_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_parts(records, server_prefetch_fields)
+        for group, records in server_prefetch_records.items()
+    }
+    if server_prefetch_records:
+        server_prefetch_summaries["overall"] = summarize_parts(
+            merge_records(server_prefetch_records), server_prefetch_fields
+        )
 
     if args.json:
         print(
             json.dumps(
-                {"sdk": sdk_summaries, "tasks": task_summaries},
+                {
+                    "sdk": sdk_summaries,
+                    "tasks": task_summaries,
+                    "lookup": lookup_summaries,
+                    "connector": connector_summaries,
+                    "server_retrieve": server_retrieve_summaries,
+                    "server_prefetch": server_prefetch_summaries,
+                },
                 indent=2,
                 sort_keys=True,
             )
@@ -321,6 +547,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Yuanrong adapter task timings "
             "(queue + data_system + lmcache = total):\n"
             + format_table(task_summaries, "adapter/op", _TASK_COLUMNS)
+        )
+    if lookup_summaries:
+        sections.append(
+            "LMCache MP lookup timings:\n"
+            + format_table(lookup_summaries, "name", _LOOKUP_COLUMNS)
+        )
+    if connector_summaries:
+        sections.append(
+            "LMCache MP engine RPC and retrieve wait timings:\n"
+            + format_table(connector_summaries, "name", _SDK_COLUMNS)
+        )
+    if server_retrieve_summaries:
+        sections.append(
+            "LMCache server retrieve timings:\n"
+            + format_table(server_retrieve_summaries, "name", _RETRIEVE_COLUMNS)
+        )
+    if server_prefetch_summaries:
+        sections.append(
+            "LMCache server prefetch timings:\n"
+            + format_table(server_prefetch_summaries, "name", _PREFETCH_COLUMNS)
         )
     print("\n\n".join(sections))
     return 0

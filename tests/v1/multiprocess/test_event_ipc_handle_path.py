@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 import inspect
+import logging
 
 # Third Party
 import msgspec
@@ -343,3 +344,69 @@ def test_handle_path_has_no_musa_specific_imports_or_branches() -> None:
         source = inspect.getsource(module)
         assert "lmcache.v1.platform.devices.musa" not in source
         assert 'device.type == "musa"' not in source
+
+
+def test_transfer_rpcs_log_engine_round_trip_time(monkeypatch) -> None:
+    """Store and retrieve RPCs log their engine-observed round trip time."""
+    # First Party
+    from lmcache.v1.client import worker_transfer
+
+    backend = _FakeEventBackend()
+    monkeypatch.setattr(
+        worker_transfer, "get_event_ipc_backend", lambda device: backend
+    )
+    monkeypatch.setattr(
+        worker_transfer, "wrap_kv_caches", lambda kv_caches: list(kv_caches.values())
+    )
+    monkeypatch.setattr(
+        worker_transfer,
+        "kv_wrapper_fds_delivered",
+        lambda wrappers, fd_channel_path, timeout: nullcontext(),
+    )
+    monkeypatch.setattr(
+        worker_transfer.torch_dev, "current_stream", lambda: MagicMock(name="stream")
+    )
+    now = [1.0]
+    monkeypatch.setattr(
+        worker_transfer,
+        "time",
+        SimpleNamespace(perf_counter=lambda: now[0]),
+    )
+    store_raw = MessagingFuture()
+    retrieve_raw = MessagingFuture()
+    client = MagicMock()
+    client.register_kv_cache.return_value = _resolved_future(True)
+    client.store.return_value = store_raw
+    client.retrieve.return_value = retrieve_raw
+    context = worker_transfer.LMCacheDrivenTransferContext(1, client)
+    kv_caches = {"layer_0": torch.empty(1)}
+    context.register(kv_caches, "model", 1, 1, 1.0, lmcache_chunk_tokens=256)
+    event = context.create_recorded_event()
+
+    messages: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Handler()
+    logger = logging.getLogger(worker_transfer.__name__)
+    original_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        context.submit_store("req-store", "key", kv_caches, [[0]], event, 1)
+        now[0] = 1.25
+        store_raw.set_result((b"", True))
+        now[0] = 2.0
+        context.submit_retrieve("req-retrieve", "key", kv_caches, [[0]], event, 1)
+        now[0] = 2.5
+        retrieve_raw.set_result((b"", True))
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+
+    assert messages == [
+        "LMCacheMP store RPC took 250.000 ms, request_id=req-store",
+        "LMCacheMP retrieve RPC took 500.000 ms, request_id=req-retrieve",
+    ]

@@ -1313,6 +1313,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 retained_keys, read_owners
             )
             total_bytes = 0
+            l1_read_seconds = 0.0
+            h2d_seconds = 0.0
             retrieve_succeeded = True
             try:
                 for obj_group_id in range(num_object_groups):
@@ -1323,9 +1325,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     # Only an unfull chunk: no full chunk to read.
                     if unfull_obj_keys and (not in_window_keys):
                         continue
+                    read_start = time.perf_counter()
                     found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
                         in_window_keys, l1_owners=read_owners
                     )
+                    l1_read_seconds += time.perf_counter() - read_start
                     if not window_objs or found_keys != in_window_keys:
                         logger.error("Some keys not found during retrieve!")
                         retrieve_succeeded = False
@@ -1334,6 +1338,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     total_bytes += sum(mo.get_size() for mo in window_objs)
                     # None-pad the skipped prefix so block-id slicing is unchanged.
                     memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
+                    transfer_start = time.perf_counter()
                     cache_context.transfer_object_group(
                         block_ids_per_group_gpu,
                         memory_objs,
@@ -1344,21 +1349,27 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         transfer_key=transfer_key,
                         block_ids_host=gpu_block_ids,
                     )
+                    h2d_seconds += time.perf_counter() - transfer_start
                     prefetched_keys.extend(in_window_keys)
                 if retrieve_succeeded and unfull_retained_keys:
-                    total_bytes += self._retrieve_unfull_chunk_objects(
-                        cache_context,
-                        key,
-                        unfull_retained_keys,
-                        [
-                            group
-                            for group in range(num_object_groups)
-                            if group not in skipped_groups
-                        ],
-                        unfull_block_ids,
-                        max(0, skip_first_n_tokens - num_chunks * chunk_size),
-                        chunk_size,
+                    unfull_bytes, unfull_l1_read, unfull_h2d = (
+                        self._retrieve_unfull_chunk_objects(
+                            cache_context,
+                            key,
+                            unfull_retained_keys,
+                            [
+                                group
+                                for group in range(num_object_groups)
+                                if group not in skipped_groups
+                            ],
+                            unfull_block_ids,
+                            max(0, skip_first_n_tokens - num_chunks * chunk_size),
+                            chunk_size,
+                        )
                     )
+                    total_bytes += unfull_bytes
+                    l1_read_seconds += unfull_l1_read
+                    h2d_seconds += unfull_h2d
                     prefetched_keys.extend(unfull_retained_keys)
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
@@ -1396,10 +1407,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 )
         if retrieve_succeeded:
             ed = time.perf_counter()
+            elapsed = ed - st
+            other_seconds = max(0.0, elapsed - l1_read_seconds - h2d_seconds)
             logger.info(
-                "Retrieved %d tokens in %.3f seconds",
+                "Retrieved %d tokens in %.3f seconds (l1_read %.3f ms, "
+                "h2d %.3f ms, other %.3f ms), bytes=%d",
                 num_tokens,
-                ed - st,
+                elapsed,
+                l1_read_seconds * 1000,
+                h2d_seconds * 1000,
+                other_seconds * 1000,
+                total_bytes,
             )
 
         return (
@@ -1572,7 +1590,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         block_ids: list[list[int]],
         skip_first_n_tokens: int,
         chunk_size: int,
-    ) -> int:
+    ) -> tuple[int, float, float]:
         """Copy an unfull chunk's read-locked objects into the GPU blocks.
 
         Runs inside a retrieve transaction, on its stream, after the producer
@@ -1590,7 +1608,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per registered chunk.
 
         Returns:
-            The bytes copied.
+            The bytes copied, the seconds spent in the storage read, and the
+            seconds spent enqueueing the H2D transfers.
 
         Raises:
             ValueError: If an object is missing or does not fit the staging
@@ -1603,9 +1622,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             key.end % chunk_size,
             skip_first_n_tokens,
         )
+        read_start = time.perf_counter()
         found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
             obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
         )
+        l1_read_seconds = time.perf_counter() - read_start
         object_buffers: list[torch.Tensor] = []
         for obj_group_id in obj_group_ids:
             object_buffer = get_unfull_chunk_staging_buffer(cache_context, obj_group_id)
@@ -1615,6 +1636,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             raise ValueError(
                 f"unfull chunk of request {key.request_id} not found during retrieve"
             )
+        transfer_start = time.perf_counter()
         for obj_group_id, memory_obj, object_buffer in zip(
             obj_group_ids, memory_objs, object_buffers, strict=True
         ):
@@ -1628,4 +1650,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 object_buffer,
                 lmcache_native.TransferDirection.H2D,
             )
-        return sum(memory_obj.get_size() for memory_obj in memory_objs)
+        h2d_seconds = time.perf_counter() - transfer_start
+        return (
+            sum(memory_obj.get_size() for memory_obj in memory_objs),
+            l1_read_seconds,
+            h2d_seconds,
+        )

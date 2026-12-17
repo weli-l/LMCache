@@ -24,9 +24,15 @@ Key log messages:
    * - INFO
      - ``Stored N tokens in X seconds``
    * - INFO
-     - ``Retrieved N tokens in X seconds``
+     - ``Retrieved N tokens in X seconds (l1_read N ms, h2d N ms, other N ms), bytes=...``
    * - INFO
-     - ``Prefetch request completed (L1+L2): N/M prefix hits``
+     - ``Prefetch request completed (L1+L2): N/M retained keys (...) in N ms``
+   * - INFO
+     - ``LMCacheMP lookup took N ms (hit_tokens=..., lookup_rpc ..., status_rpc ...), request_id=...``
+   * - INFO
+     - ``LMCacheMP store RPC took N ms, request_id=...`` / ``LMCacheMP retrieve RPC took N ms, request_id=...``
+   * - INFO
+     - ``LMCacheMP retrieve finished in N ms, request_id=...``
    * - DEBUG
      - ``MP store start: session=... device=...``
    * - DEBUG

@@ -114,6 +114,25 @@ also reads the ``<Backend> exists/load_kvc/store_kvc took ...`` lines of
 the AscendStoreConnector backends of vLLM-Ascend, so the SDK call
 latencies of both stacks can be compared directly.
 
+Multiprocess engine and server latency lines are parsed as well:
+
+- Engine lookup: ``LMCacheMP lookup took N ms (hit_tokens=..., lookup_rpc
+  N ms, status_rpc N ms in K calls), request_id=...`` once per finalized
+  lookup.
+- Engine RPC round trips: ``LMCacheMP store RPC took N ms, request_id=...``
+  and ``LMCacheMP retrieve RPC took N ms, request_id=...``.
+- Engine retrieve wait: ``LMCacheMP retrieve finished in N ms,
+  request_id=...`` from submit until the worker observes completion.
+- Server retrieve: ``Retrieved N tokens in X seconds (l1_read N ms,
+  h2d N ms, other N ms), bytes=...``.  ``h2d`` is the time to enqueue the
+  asynchronous device copies; device completion is visible in the engine
+  retrieve wait.
+- Server prefetch: ``Prefetch request completed (L1+L2): ... in N ms``.
+
+The tool prints these as separate lookup, engine RPC / retrieve wait,
+server retrieve and server prefetch tables (JSON keys ``lookup``,
+``connector``, ``server_retrieve`` and ``server_prefetch``).
+
 .. note::
 
    The yuanrong SDK runs each call in C++ while holding the GIL, so no

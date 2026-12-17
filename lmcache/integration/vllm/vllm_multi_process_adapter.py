@@ -1454,6 +1454,9 @@ class LMCacheMPWorkerAdapter:
         # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
         self._dropped_retrieves: set[str] = set()
 
+        # Submit time of each pending retrieve, logged once when it finishes.
+        self._retrieve_started_at: dict[str, float] = {}
+
         # The store requests that have finished execution in LMCache
         self.finished_stores: set[str] = set()
         # The finished request ids that are passed via vLLM and also
@@ -2053,6 +2056,7 @@ class LMCacheMPWorkerAdapter:
             request_configs=request_configs,
         )
         transfer_ctx = self._require_transfer_ctx("submitting retrieve requests")
+        started_at = time.monotonic()
         future = transfer_ctx.submit_retrieve(
             request_id,
             key,
@@ -2063,6 +2067,7 @@ class LMCacheMPWorkerAdapter:
             skip_first_n_tokens=op.skip_first_n_tokens,
         )
         self.retrieve_futures[request_id] = (future, op.flat_block_ids)
+        self._retrieve_started_at[request_id] = started_at
         if event is not None:
             self.retrieve_events[request_id] = event
 
@@ -2229,6 +2234,7 @@ class LMCacheMPWorkerAdapter:
                 self._failed_request_ids.add(request_id)
             self.store_futures.clear()
             self.retrieve_futures.clear()
+            self._retrieve_started_at.clear()
             self.store_events.clear()
             self.retrieve_events.clear()
 
@@ -2274,6 +2280,7 @@ class LMCacheMPWorkerAdapter:
                 continue
 
             finished_retrieves.add(request_id)
+            self._log_retrieve_finished(request_id)
 
             if not r_result:
                 self.error_block_ids.update(r_block_ids)
@@ -2356,6 +2363,7 @@ class LMCacheMPWorkerAdapter:
                 self._failed_request_ids.add(request_id)
             self.store_futures.clear()
             self.retrieve_futures.clear()
+            self._retrieve_started_at.clear()
             self.store_events.clear()
             self.retrieve_events.clear()
 
@@ -2398,6 +2406,7 @@ class LMCacheMPWorkerAdapter:
                 continue
 
             finished_retrieves.add(request_id)
+            self._log_retrieve_finished(request_id)
 
             if not r_result:
                 self.error_block_ids.update(r_block_ids)
@@ -2659,4 +2668,16 @@ class LMCacheMPWorkerAdapter:
             request_id=request_id,
             cache_salt=cache_salt,
             request_configs=request_configs,
+        )
+
+    def _log_retrieve_finished(self, request_id: str) -> None:
+        """Log how long a retrieve took from submit to observed completion."""
+        started_at = self._retrieve_started_at.pop(request_id, None)
+        if started_at is None:
+            return
+        elapsed_ms = (time.monotonic() - started_at) * 1000
+        logger.info(
+            "LMCacheMP retrieve finished in %.3f ms, request_id=%s",
+            elapsed_ms,
+            request_id,
         )

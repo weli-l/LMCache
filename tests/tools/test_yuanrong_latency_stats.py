@@ -14,6 +14,7 @@ from lmcache.tools.yuanrong_latency_stats import (
     main,
     parse_lines,
     summarize,
+    summarize_parts,
     summarize_tasks,
 )
 
@@ -205,3 +206,130 @@ def test_main_json_output_and_missing_records(tmp_path, capsys):
     empty.write_text("no timings here\n")
     assert main([str(empty)]) == 1
     assert "No KVC timing records found." in capsys.readouterr().err
+
+
+_MP_TIMING_LINES = [
+    "INFO lmcache.integration.vllm.mp_lookup_state: LMCacheMP lookup took "
+    "500.250 ms (hit_tokens=128, lookup_rpc 10.000 ms, "
+    "status_rpc 20.500 ms in 3 calls), request_id=r1",
+    "LMCacheMP retrieve RPC took 12.345 ms, request_id=r1",
+    "LMCacheMP store RPC took 6.000 ms, request_id=r2",
+    "LMCacheMP retrieve finished in 40.000 ms, request_id=r1",
+    "Retrieved 512 tokens in 0.125 seconds (l1_read 25.000 ms, "
+    "h2d 75.000 ms, other 25.000 ms), bytes=2000000",
+    "Prefetch request completed (L1+L2): 4/5 retained keys (1 L1, 3 L2) "
+    "in 12.5 ms (external_request_id=r1, prefetch_request_id=7)",
+]
+
+
+def test_parse_mp_connector_and_server_transfer_lines():
+    records = parse_lines(_MP_TIMING_LINES)
+
+    assert records == {
+        "LMCacheMP/lookup": [
+            {
+                "elapsed_ms": 500.25,
+                "hit_tokens": 128,
+                "lookup_rpc_ms": 10.0,
+                "status_rpc_ms": 20.5,
+                "status_calls": 3,
+            }
+        ],
+        "LMCacheMP/retrieve_rpc": [{"elapsed_ms": 12.345}],
+        "LMCacheMP/store_rpc": [{"elapsed_ms": 6.0}],
+        "LMCacheMP/retrieve": [{"elapsed_ms": 40.0}],
+        "LMCacheServer/retrieve": [
+            {
+                "elapsed_ms": 125.0,
+                "l1_read_ms": 25.0,
+                "h2d_ms": 75.0,
+                "other_ms": 25.0,
+                "tokens": 512,
+                "bytes": 2000000,
+            }
+        ],
+        "LMCacheServer/prefetch": [
+            {
+                "elapsed_ms": 12.5,
+                "keys": 4,
+                "requested_keys": 5,
+                "l1_keys": 1,
+                "l2_keys": 3,
+            }
+        ],
+    }
+
+
+def test_summarize_parts_averages_breakdown_fields():
+    records = [
+        {
+            "elapsed_ms": 10.0,
+            "l1_read_ms": 2.0,
+            "h2d_ms": 6.0,
+            "other_ms": 2.0,
+            "tokens": 512,
+            "bytes": 1000000,
+        },
+        {
+            "elapsed_ms": 30.0,
+            "l1_read_ms": 6.0,
+            "h2d_ms": 18.0,
+            "other_ms": 6.0,
+            "tokens": 256,
+            "bytes": 3000000,
+        },
+    ]
+
+    summary = summarize_parts(records, ("l1_read_ms", "h2d_ms", "other_ms", "tokens"))
+
+    assert summary["avg_ms"] == 20.0
+    assert summary["avg_l1_read_ms"] == 4.0
+    assert summary["avg_h2d_ms"] == 12.0
+    assert summary["avg_other_ms"] == 4.0
+    assert summary["avg_tokens"] == 384.0
+    assert summary["total_mb"] == 4.0
+    assert summary["throughput_mb_s"] == 100.0
+
+
+def test_main_prints_connector_and_server_transfer_tables(tmp_path, capsys):
+    log = tmp_path / "all.log"
+    log.write_text("\n".join(_MP_TIMING_LINES) + "\n")
+
+    assert main([str(log)]) == 0
+    out = capsys.readouterr().out
+    assert "LMCache MP lookup timings" in out
+    assert "LMCache MP engine RPC and retrieve wait timings" in out
+    assert "LMCache server retrieve timings" in out
+    assert "LMCache server prefetch timings" in out
+    assert "LMCacheMP/lookup" in out
+    assert "LMCacheMP/retrieve_rpc" in out
+    assert "LMCacheMP/store_rpc" in out
+    assert "LMCacheMP/retrieve " in out
+    assert "LMCacheServer/retrieve" in out
+    assert "LMCacheServer/prefetch" in out
+
+
+def test_main_json_includes_connector_and_server_sections(tmp_path, capsys):
+    log = tmp_path / "all.log"
+    log.write_text("\n".join(_MP_TIMING_LINES) + "\n")
+
+    assert main(["--json", str(log)]) == 0
+    output = json.loads(capsys.readouterr().out)
+    lookup = output["lookup"]["LMCacheMP/lookup"]
+    assert lookup["avg_lookup_rpc_ms"] == 10.0
+    assert lookup["avg_status_rpc_ms"] == 20.5
+    assert lookup["avg_status_calls"] == 3.0
+    assert lookup["avg_hit_tokens"] == 128.0
+    connector = output["connector"]
+    assert connector["LMCacheMP/retrieve_rpc"]["avg_ms"] == 12.345
+    assert connector["LMCacheMP/store_rpc"]["avg_ms"] == 6.0
+    assert connector["LMCacheMP/retrieve"]["avg_ms"] == 40.0
+    assert "overall" in connector
+    retrieve = output["server_retrieve"]["LMCacheServer/retrieve"]
+    assert retrieve["avg_l1_read_ms"] == 25.0
+    assert retrieve["avg_h2d_ms"] == 75.0
+    assert retrieve["avg_other_ms"] == 25.0
+    assert retrieve["avg_tokens"] == 512.0
+    prefetch = output["server_prefetch"]["LMCacheServer/prefetch"]
+    assert prefetch["avg_keys"] == 4.0
+    assert prefetch["avg_l2_keys"] == 3.0
