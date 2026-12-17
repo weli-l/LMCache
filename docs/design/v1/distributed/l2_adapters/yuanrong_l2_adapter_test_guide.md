@@ -4,7 +4,7 @@
 
 ## 测试范围
 
-一共 6 个场景，建议按顺序做，前一个通过再做下一个。
+一共 7 个场景，建议按顺序做，前一个通过再做下一个。
 
 | 场景 | 验证什么 | 需要几台机器 | 需要 yuanrong SDK |
 |---|---|---|---|
@@ -14,6 +14,7 @@
 | 4 | 跨节点共享：A 节点写入，B 节点查找并读回 | 2 | 是 |
 | 5 | `lmcache server` 能加载 adapter | 1 | 是 |
 | 6 | 端到端：两个 vLLM 实例通过 yuanrong 共享 KV（可选） | 2 | 是 |
+| 7 | 时延打点：区分 LMCache 时延与 data-system 时延 | 1 | 是 |
 
 场景 4 是这次功能的核心：它通过，就说明"A 节点存、B 节点取"这条通路是好的。
 
@@ -29,7 +30,7 @@
 编写本文档时，手头的环境没有 yuanrong SDK，也没有 worker，所以各场景的期望结果来源不同：
 
 - 场景 1 的结果是在没有 SDK 的环境里实际运行得到的。
-- 场景 3、4、5 的命令和输出格式，是用一个假的 SDK 替身实际运行得到的。adapter、基准工具、`lmcache server` 都是真实代码，只有最底下调用 yuanrong 的那一层是替身。
+- 场景 3、4、5、7 的命令和输出格式，是用一个假的 SDK 替身实际运行得到的。adapter、基准工具、`lmcache server` 都是真实代码，只有最底下调用 yuanrong 的那一层是替身。
 - 涉及 yuanrong 真实行为的部分（场景 2、场景 4 的跨节点读取、场景 6）没有在真实环境执行过，期望结果是按代码和 yuanrong 源码推出来的，需要在真实环境确认。
 
 ---
@@ -109,18 +110,19 @@ dscli query cluster --coordinator_address "<A_IP>:31511"
 
 ## 场景 1：单元测试（不需要 SDK）
 
-**验证内容**：adapter 的写入、查找、读取、删除、加锁、出错处理等逻辑。
+**验证内容**：adapter 的写入、查找、读取、删除、加锁、出错处理、时延打点等逻辑，以及时延日志汇总工具。
 
 **操作**（任意一台机器）：
 
 ```bash
 cd LMCache
-pytest -q -rs tests/v1/distributed/test_yuanrong_l2_adapter.py
+pytest -q -rs tests/v1/distributed/test_yuanrong_l2_adapter.py \
+  tests/tools/test_yuanrong_latency_stats.py
 ```
 
 **期望结果**：
 
-- 最后一行是 `63 passed, 1 skipped`。
+- 最后一行是 `77 passed, 1 skipped`。
 - 被跳过的那个测试带有说明：`set LMCACHE_YUANRONG_WORKER_ADDR=host:port to run against a live worker`。这是集成测试，场景 2 会跑到它。
 - 输出里有几条 `ERROR ... YuanrongL2Adapter ... failed` 日志。这是测试故意制造的失败场景，属于正常现象。
 
@@ -135,12 +137,13 @@ pytest -q -rs tests/v1/distributed/test_yuanrong_l2_adapter.py
 ```bash
 cd LMCache
 LMCACHE_YUANRONG_WORKER_ADDR=<本机IP>:31501 \
-  pytest -q -rs tests/v1/distributed/test_yuanrong_l2_adapter.py
+  pytest -q -rs tests/v1/distributed/test_yuanrong_l2_adapter.py \
+  tests/tools/test_yuanrong_latency_stats.py
 ```
 
 **期望结果**：
 
-- 最后一行是 `64 passed`，没有 failed。场景 1 里跳过的那个测试在这里通过。
+- 最后一行是 `78 passed`，没有 failed。场景 1 里跳过的那个测试在这里通过。
 - 如果集成测试失败，看报错里的 `code: [...]`，对照"常见问题"排查。
 
 ---
@@ -392,6 +395,49 @@ B 节点的 `lmcache server` 是刚启动的，本地缓存是空的，所以如
 
 ---
 
+## 场景 7：时延打点（区分 LMCache 时延与 data-system 时延）
+
+**验证内容**：adapter 在 `lmcache server` 日志里为每次 yuanrong SDK 调用和每个 adapter 任务记录了耗时。用汇总工具读日志，看时间花在 yuanrong（data-system）还是 LMCache 自己的适配层。
+
+**操作**：
+
+1. 按场景 5 或场景 6 启动 `lmcache server` 和 vLLM，把 `lmcache server` 的输出保存到文件，例如 `lmcache server ... > /tmp/server.log 2>&1`。
+2. 发几条会命中 L2 的请求，让日志里有 lookup、load、store 记录。
+3. 汇总日志：
+
+```bash
+cd LMCache
+python -m lmcache.tools.yuanrong_latency_stats /tmp/server.log
+```
+
+工具也能读打了 `vllm-ascend-v0.30.0rc2-kvc-latency-stats.patch` 的 vLLM-Ascend 日志，两边用同一个命令对比。
+
+**期望结果**：
+
+- `lmcache server` 日志里出现两种打点行（日志级别是 INFO，默认就会输出），例如：
+
+```text
+Yuanrong exists took 0.412 ms, keys=8
+Yuanrong load_kvc took 12.345 ms, bytes=67108864
+Yuanrong store_kvc took 13.000 ms, bytes=67108864
+YuanrongL2Adapter store task 3 took 14.100 ms (queue 0.100 ms, data_system 13.000 ms, lmcache 1.000 ms), keys=1, bytes=67108864
+```
+
+- 工具输出两张表：第一张是 SDK 调用时延（`Yuanrong/exists`、`Yuanrong/load_kvc`、`Yuanrong/store_kvc`，也会列出 Mooncake、Memcache 后端的行），第二张是 adapter 任务时延，带 `avg_queue_ms`、`avg_data_system_ms`、`avg_lmcache_ms` 三列。
+- 字段含义：
+  - `Yuanrong <操作> took ... ms`：单次 yuanrong SDK 调用耗时，即 data-system 时延。跨节点读取时包含从持有数据的节点取回数据的时间。调用报错时这行也会输出。
+  - 任务行的总耗时从提交任务算起，拆成三部分：
+    - `queue`：提交后等线程池里的线程开始执行的时间；
+    - `data_system`：任务里所有 SDK 调用的耗时之和；
+    - `lmcache`：adapter 自己的开销（key 编码、分批、把 SDK 缓冲区拷进 L1 对象、加锁记账、通知等），等于总耗时减去前两项。
+- 判断方法：
+  - `data_system` 占比大：时延在 yuanrong worker 或跨节点取数，需要查 worker 和网络；
+  - `lmcache` 占比大：时延在 adapter 内部，比如从 SDK 缓冲区到 L1 的拷贝；
+  - `queue` 占比大：线程池线程不够用，或者某个 SDK 调用持有 GIL 时其他线程在等。
+- 如果没有看到这些日志行，检查 `LMCACHE_LOG_LEVEL` 是否被设成了 WARNING 或更高。
+
+---
+
 ## 常见问题
 
 | 现象 | 原因 | 处理办法 |
@@ -412,9 +458,10 @@ B 节点的 `lmcache server` 是刚启动的，本地缓存是空的，所以如
 
 | 场景 | 通过标准 | 实际结果 |
 |---|---|---|
-| 1 | `63 passed, 1 skipped` | |
-| 2 | `64 passed` | |
+| 1 | `77 passed, 1 skipped` | |
+| 2 | `78 passed` | |
 | 3 | 写入、查找、读回都是 `8/8`，数据校验通过 | |
 | 4 | B 节点查找 `found=8/8`，读回 `loaded=8/8` | |
 | 5 | `/status` 里 `is_healthy` 为 `true` | |
 | 6（可选） | B 节点 `L2 hits (tokens)` 大于 0，回答与 A 节点一致 | |
+| 7 | 工具输出两张表，能看到 SDK 调用与 adapter 任务各段耗时 | |

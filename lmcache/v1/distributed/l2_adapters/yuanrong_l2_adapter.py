@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 import threading
+import time
 
 if TYPE_CHECKING:
     # First Party
@@ -155,6 +156,52 @@ def _split_batch(sizes: Sequence[int]) -> Iterator[tuple[int, int]]:
         payload += size
     if start < len(sizes):
         yield start, len(sizes)
+
+
+class _TaskTimer:
+    """Measures one adapter task in three parts.
+
+    The total runs from the ``submit_*_task`` call until the result is
+    recorded.  It splits into the time the task waited in the executor queue
+    (``queue``), the time of the SDK calls the task made (``data_system``),
+    and the rest: key encoding, batch splitting, copies into the L1 objects
+    and bookkeeping (``lmcache``).
+    """
+
+    def __init__(self, submitted_at: float) -> None:
+        """Create the timer of a task submitted at ``submitted_at``.
+
+        Args:
+            submitted_at: Value of ``time.perf_counter()`` when the task was
+                submitted.
+        """
+        self._submitted_at = submitted_at
+        self._started_at = submitted_at
+        self._data_system_seconds = 0.0
+
+    def start(self) -> None:
+        """Record the moment a worker thread starts the task."""
+        self._started_at = time.perf_counter()
+
+    def add_data_system(self, seconds: float) -> None:
+        """Add the duration of one SDK call.
+
+        Args:
+            seconds: Elapsed time of the call.
+        """
+        self._data_system_seconds += seconds
+
+    def summary(self) -> tuple[float, float, float, float]:
+        """Return the times elapsed up to this call, in milliseconds.
+
+        Returns:
+            ``(total_ms, queue_ms, data_system_ms, lmcache_ms)``.
+        """
+        total_ms = (time.perf_counter() - self._submitted_at) * 1000.0
+        queue_ms = (self._started_at - self._submitted_at) * 1000.0
+        data_system_ms = self._data_system_seconds * 1000.0
+        lmcache_ms = max(0.0, total_ms - queue_ms - data_system_ms)
+        return total_ms, queue_ms, data_system_ms, lmcache_ms
 
 
 class YuanrongL2AdapterConfig(L2AdapterConfigBase):
@@ -302,7 +349,10 @@ class YuanrongL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if not self._enqueue(self._store, list(keys), list(objects), task_id):
+            submitted_at = time.perf_counter()
+            if not self._enqueue(
+                self._store, list(keys), list(objects), task_id, submitted_at
+            ):
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
         return task_id
 
@@ -320,7 +370,8 @@ class YuanrongL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if not self._enqueue(self._lookup, list(keys), task_id):
+            submitted_at = time.perf_counter()
+            if not self._enqueue(self._lookup, list(keys), task_id, submitted_at):
                 self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
         return task_id
 
@@ -347,7 +398,10 @@ class YuanrongL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if not self._enqueue(self._load, list(keys), list(objects), task_id):
+            submitted_at = time.perf_counter()
+            if not self._enqueue(
+                self._load, list(keys), list(objects), task_id, submitted_at
+            ):
                 self._completed_load_tasks[task_id] = Bitmap(len(keys))
         return task_id
 
@@ -453,6 +507,7 @@ class YuanrongL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
         task_id: L2TaskId,
+        submitted_at: float,
     ) -> None:
         """Store the objects of one task, record its result and signal the
         store event fd.
@@ -461,19 +516,37 @@ class YuanrongL2Adapter(L2AdapterInterface):
             keys: The keys to store.
             objects: The objects to store, one per key.
             task_id: The ID that receives the result.
+            submitted_at: Value of ``time.perf_counter()`` when the task was
+                submitted.
         """
+        timer = _TaskTimer(submitted_at)
+        timer.start()
         # The SDK takes the length of a value from the item count of the
         # buffer, so every object is passed as a view of bytes.
         values = [memoryview(obj.byte_array).cast("B") for obj in objects]
         names = [object_key_to_yuanrong_key(key) for key in keys]
+        payload_sizes = [value.nbytes for value in values]
         transferred = 0
         success = True
         new_keys: list[ObjectKey] = []
         new_sizes: list[int] = []
         try:
-            for start, end in _split_batch([value.nbytes for value in values]):
+            for start, end in _split_batch(payload_sizes):
+                call_bytes = sum(payload_sizes[start:end])
                 try:
-                    failed = self._kv_client.mset(names[start:end], values[start:end])
+                    call_start = time.perf_counter()
+                    try:
+                        failed = self._kv_client.mset(
+                            names[start:end], values[start:end]
+                        )
+                    finally:
+                        elapsed_seconds = time.perf_counter() - call_start
+                        timer.add_data_system(elapsed_seconds)
+                        logger.info(
+                            "Yuanrong store_kvc took %.3f ms, bytes=%d",
+                            elapsed_seconds * 1000.0,
+                            call_bytes,
+                        )
                 except RuntimeError:
                     # Only this call failed. Keys that earlier calls of the
                     # task stored stay stored.
@@ -487,11 +560,11 @@ class YuanrongL2Adapter(L2AdapterInterface):
                     continue
                 rejected = set(failed)
                 accepted = [
-                    (key, value.nbytes)
-                    for key, name, value in zip(
+                    (key, size)
+                    for key, name, size in zip(
                         keys[start:end],
                         names[start:end],
-                        values[start:end],
+                        payload_sizes[start:end],
                         strict=True,
                     )
                     if name not in rejected
@@ -508,6 +581,19 @@ class YuanrongL2Adapter(L2AdapterInterface):
             if not success:
                 self._failed_task_count += 1
         self._notify_keys_stored(new_keys, new_sizes)
+        total_ms, queue_ms, data_system_ms, lmcache_ms = timer.summary()
+        logger.info(
+            "YuanrongL2Adapter store task %d took %.3f ms "
+            "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), "
+            "keys=%d, bytes=%d",
+            task_id,
+            total_ms,
+            queue_ms,
+            data_system_ms,
+            lmcache_ms,
+            len(keys),
+            sum(payload_sizes),
+        )
         self._store_efd.notify()
 
     def _record_stored(
@@ -531,14 +617,23 @@ class YuanrongL2Adapter(L2AdapterInterface):
                 new_keys.append(key)
                 new_sizes.append(size)
 
-    def _lookup(self, keys: list[ObjectKey], task_id: L2TaskId) -> None:
+    def _lookup(
+        self,
+        keys: list[ObjectKey],
+        task_id: L2TaskId,
+        submitted_at: float,
+    ) -> None:
         """Look up and lock the keys of one task, record the result and
         signal the lookup event fd.
 
         Args:
             keys: The keys to look up.
             task_id: The ID that receives the result.
+            submitted_at: Value of ``time.perf_counter()`` when the task was
+                submitted.
         """
+        timer = _TaskTimer(submitted_at)
+        timer.start()
         bitmap = Bitmap(len(keys))
         accessed: list[ObjectKey] = []
         failed = False
@@ -546,7 +641,17 @@ class YuanrongL2Adapter(L2AdapterInterface):
             names = [object_key_to_yuanrong_key(key) for key in keys]
             for start, end in _split_batch([0] * len(keys)):
                 try:
-                    exists = self._kv_client.exist(names[start:end])
+                    call_start = time.perf_counter()
+                    try:
+                        exists = self._kv_client.exist(names[start:end])
+                    finally:
+                        elapsed_seconds = time.perf_counter() - call_start
+                        timer.add_data_system(elapsed_seconds)
+                        logger.info(
+                            "Yuanrong exists took %.3f ms, keys=%d",
+                            elapsed_seconds * 1000.0,
+                            end - start,
+                        )
                 except RuntimeError:
                     # The keys of this call stay unlocked and are misses.
                     logger.exception(
@@ -570,6 +675,17 @@ class YuanrongL2Adapter(L2AdapterInterface):
             if failed:
                 self._failed_task_count += 1
         self._notify_keys_accessed(accessed)
+        total_ms, queue_ms, data_system_ms, lmcache_ms = timer.summary()
+        logger.info(
+            "YuanrongL2Adapter lookup task %d took %.3f ms "
+            "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), keys=%d",
+            task_id,
+            total_ms,
+            queue_ms,
+            data_system_ms,
+            lmcache_ms,
+            len(keys),
+        )
         self._lookup_efd.notify()
 
     def _lock_found(
@@ -604,6 +720,7 @@ class YuanrongL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
         task_id: L2TaskId,
+        submitted_at: float,
     ) -> None:
         """Load the objects of one task, record the result and signal the
         load event fd.
@@ -616,15 +733,32 @@ class YuanrongL2Adapter(L2AdapterInterface):
             keys: The keys to load.
             objects: The buffers to load into, one per key.
             task_id: The ID that receives the result.
+            submitted_at: Value of ``time.perf_counter()`` when the task was
+                submitted.
         """
+        timer = _TaskTimer(submitted_at)
+        timer.start()
         bitmap = Bitmap(len(keys))
         failed = False
+        sizes: list[int] = []
         try:
             names = [object_key_to_yuanrong_key(key) for key in keys]
             destinations = [memoryview(obj.byte_array).cast("B") for obj in objects]
-            for start, end in _split_batch([len(dst) for dst in destinations]):
+            sizes = [len(dst) for dst in destinations]
+            for start, end in _split_batch(sizes):
+                call_bytes = sum(sizes[start:end])
                 try:
-                    values = self._kv_client.get(names[start:end])
+                    call_start = time.perf_counter()
+                    try:
+                        values = self._kv_client.get(names[start:end])
+                    finally:
+                        elapsed_seconds = time.perf_counter() - call_start
+                        timer.add_data_system(elapsed_seconds)
+                        logger.info(
+                            "Yuanrong load_kvc took %.3f ms, bytes=%d",
+                            elapsed_seconds * 1000.0,
+                            call_bytes,
+                        )
                 except RuntimeError:
                     logger.exception(
                         "YuanrongL2Adapter load task %d failed to read keys %d to %d",
@@ -657,6 +791,19 @@ class YuanrongL2Adapter(L2AdapterInterface):
             self._completed_load_tasks[task_id] = bitmap
             if failed:
                 self._failed_task_count += 1
+        total_ms, queue_ms, data_system_ms, lmcache_ms = timer.summary()
+        logger.info(
+            "YuanrongL2Adapter load task %d took %.3f ms "
+            "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), "
+            "keys=%d, bytes=%d",
+            task_id,
+            total_ms,
+            queue_ms,
+            data_system_ms,
+            lmcache_ms,
+            len(keys),
+            sum(sizes),
+        )
         self._load_efd.notify()
 
     def _forget_stored(

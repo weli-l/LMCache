@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import argparse
 import enum
 import json
+import logging
 import os
 import re
 import select
@@ -32,6 +33,7 @@ from lmcache.v1.distributed.internal_api import L2AdapterListener
 from lmcache.v1.distributed.l2_adapters import (
     L2AdapterInterface,
     create_l2_adapter,
+    yuanrong_l2_adapter,
 )
 from lmcache.v1.distributed.l2_adapters.config import (
     add_l2_adapters_args,
@@ -384,6 +386,52 @@ def load(
     return adapter.query_load_result(tid)
 
 
+class _StepClock:
+    """Fake ``perf_counter`` that advances by a fixed step on every call."""
+
+    def __init__(self, start: float = 10.0, step: float = 0.001) -> None:
+        self.current = start
+        self.step = step
+
+    def __call__(self) -> float:
+        value = self.current
+        self.current += self.step
+        return value
+
+
+class _LogCapture(logging.Handler):
+    """Collect the formatted messages the adapter logger emits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.fixture
+def step_clock(monkeypatch: pytest.MonkeyPatch) -> _StepClock:
+    """Replace ``time`` in the adapter module with a deterministic clock."""
+    clock = _StepClock()
+    monkeypatch.setattr(
+        yuanrong_l2_adapter, "time", types.SimpleNamespace(perf_counter=clock)
+    )
+    return clock
+
+
+@pytest.fixture
+def adapter_logs() -> Iterator[list[str]]:
+    """Capture the messages the adapter logger emits."""
+    handler = _LogCapture()
+    log = logging.getLogger(yuanrong_l2_adapter.logger.name)
+    log.addHandler(handler)
+    try:
+        yield handler.messages
+    finally:
+        log.removeHandler(handler)
+
+
 class _RecordingListener(L2AdapterListener):
     def __init__(self) -> None:
         self.stored: list[list[ObjectKey]] = []
@@ -631,6 +679,100 @@ class TestStoreLookupLoad:
         assert fake_client.mset_calls == [(1, 2 * _MAX_BYTES_PER_CALL)]
         bm = load(adapter, [key], [create_memory_obj(size=oversized)])
         assert bm is not None and bm.test(0) is True
+
+
+class TestLatencyStats:
+    def test_each_sdk_call_and_task_is_logged(
+        self,
+        adapter: YuanrongL2Adapter,
+        step_clock: _StepClock,
+        adapter_logs: list[str],
+    ) -> None:
+        key = create_object_key(1)
+        store(adapter, [key], [create_memory_obj()])
+        lookup(adapter, [key])
+        load(adapter, [key], [create_memory_obj(fill_value=0.0)])
+
+        assert "Yuanrong store_kvc took 1.000 ms, bytes=64" in adapter_logs
+        assert (
+            "YuanrongL2Adapter store task 0 took 4.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 2.000 ms), "
+            "keys=1, bytes=64"
+        ) in adapter_logs
+        assert "Yuanrong exists took 1.000 ms, keys=1" in adapter_logs
+        assert (
+            "YuanrongL2Adapter lookup task 1 took 4.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 2.000 ms), keys=1"
+        ) in adapter_logs
+        assert "Yuanrong load_kvc took 1.000 ms, bytes=64" in adapter_logs
+        assert (
+            "YuanrongL2Adapter load task 2 took 4.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 2.000 ms), "
+            "keys=1, bytes=64"
+        ) in adapter_logs
+
+    def test_a_task_split_across_calls_logs_each_call(
+        self,
+        adapter: YuanrongL2Adapter,
+        step_clock: _StepClock,
+        adapter_logs: list[str],
+    ) -> None:
+        keys = [create_object_key(i) for i in range(_MAX_KEYS_PER_CALL + 1)]
+        objects = [create_memory_obj() for _ in keys]
+
+        store(adapter, keys, objects, timeout=30.0)
+
+        call_logs = [
+            message
+            for message in adapter_logs
+            if message.startswith("Yuanrong store_kvc")
+        ]
+        assert call_logs == [
+            "Yuanrong store_kvc took 1.000 ms, bytes=64000",
+            "Yuanrong store_kvc took 1.000 ms, bytes=64",
+        ]
+        assert (
+            "YuanrongL2Adapter store task 0 took 6.000 ms "
+            "(queue 1.000 ms, data_system 2.000 ms, lmcache 3.000 ms), "
+            f"keys={_MAX_KEYS_PER_CALL + 1}, bytes=64064"
+        ) in adapter_logs
+
+    @pytest.mark.parametrize(
+        ("operation", "error_attribute", "expected_call_log"),
+        [
+            ("store", "mset_error", "Yuanrong store_kvc took 1.000 ms, bytes=64"),
+            ("lookup", "exist_error", "Yuanrong exists took 1.000 ms, keys=1"),
+            ("load", "get_error", "Yuanrong load_kvc took 1.000 ms, bytes=64"),
+        ],
+    )
+    def test_a_call_that_raises_is_still_logged(
+        self,
+        adapter: YuanrongL2Adapter,
+        fake_client: _FakeKVClient,
+        step_clock: _StepClock,
+        adapter_logs: list[str],
+        operation: str,
+        error_attribute: str,
+        expected_call_log: str,
+    ) -> None:
+        key = create_object_key(1)
+        setattr(fake_client, error_attribute, RuntimeError("worker unreachable"))
+
+        if operation == "store":
+            result = store(adapter, [key], [create_memory_obj()])
+            assert not result.is_successful()
+        elif operation == "lookup":
+            bm = lookup(adapter, [key])
+            assert bm is not None and bm.test(0) is False
+        else:
+            bm = load(adapter, [key], [create_memory_obj()])
+            assert bm is not None and bm.test(0) is False
+
+        assert expected_call_log in adapter_logs
+        assert any(
+            message.startswith(f"YuanrongL2Adapter {operation} task 0 took 4.000 ms")
+            for message in adapter_logs
+        )
 
 
 class TestEviction:

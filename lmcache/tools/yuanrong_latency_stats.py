@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Summarize yuanrong KV transfer timing lines from service logs.
+
+The yuanrong L2 adapter logs the time of each yuanrong SDK call and of each
+adapter task, split into queue, data-system and LMCache time.  The
+AscendStoreConnector backends of vLLM-Ascend log the same ``<Backend> <op>
+took ...`` lines, so the same tool reads the logs of both stacks and its SDK
+call groups can be compared directly.
+
+Usage::
+
+    python -m lmcache.tools.yuanrong_latency_stats /path/to/server.log
+    tail -f /path/to/server.log | python -m lmcache.tools.yuanrong_latency_stats -
+"""
+
+# Standard
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+import argparse
+import glob
+import json
+import math
+import re
+import sys
+
+SDK_TIMING_PATTERN = re.compile(
+    r"(?P<backend>Yuanrong(?:Backend)?|Mooncake(?:Backend)?|Memcache(?:Backend)?)\s+"
+    r"(?P<op>load_kvc|store_kvc|exists)\s+took\s+"
+    r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms"
+    r"(?:,\s+bytes=(?P<bytes>\d+))?"
+)
+
+TASK_TIMING_PATTERN = re.compile(
+    r"YuanrongL2Adapter\s+(?P<op>lookup|load|store)\s+task\s+\d+\s+took\s+"
+    r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms\s+"
+    r"\(queue\s+(?P<queue_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"data_system\s+(?P<data_system_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"lmcache\s+(?P<lmcache_ms>\d+(?:\.\d+)?)\s+ms\),\s+"
+    r"keys=(?P<keys>\d+)"
+    r"(?:,\s+bytes=(?P<bytes>\d+))?"
+)
+
+BYTES_PER_MB = 1000 * 1000
+TASK_GROUP_PREFIX = "YuanrongL2Adapter/"
+_SDK_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "total_mb",
+    "throughput_mb_s",
+)
+_TASK_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "avg_queue_ms",
+    "avg_data_system_ms",
+    "avg_lmcache_ms",
+    "total_mb",
+    "throughput_mb_s",
+)
+
+
+def normalize_backend_name(name: str) -> str:
+    """Drop the ``Backend`` suffix that the vLLM-Ascend backends log."""
+    return name.removesuffix("Backend")
+
+
+def group_key(name: str, op: str) -> str:
+    """Return the summary key of one timed operation."""
+    return f"{name}/{op}"
+
+
+def iter_input_paths(patterns: list[str], recursive: bool) -> Iterable[Path]:
+    """Yield the existing files named by paths, directories or globs."""
+    for pattern in patterns:
+        path = Path(pattern)
+        if path.exists():
+            if path.is_dir():
+                glob_pattern = "**/*" if recursive else "*"
+                yield from (p for p in path.glob(glob_pattern) if p.is_file())
+            else:
+                yield path
+            continue
+
+        matched_paths = [Path(p) for p in glob.glob(pattern) if Path(p).is_file()]
+        if not matched_paths:
+            raise FileNotFoundError(f"No files matched: {pattern}")
+        yield from matched_paths
+
+
+def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]:
+    """Parse the timing lines of an iterable of log lines.
+
+    Args:
+        lines: Log lines, with or without the log prefix.
+
+    Returns:
+        Records keyed by ``<name>/<op>``: SDK calls as ``Yuanrong/exists``,
+        ``Yuanrong/load_kvc`` and ``Yuanrong/store_kvc`` (also for the
+        Mooncake and Memcache backends), adapter tasks as
+        ``YuanrongL2Adapter/lookup``, ``/load`` and ``/store``.
+    """
+    records: dict[str, list[dict[str, int | float]]] = defaultdict(list)
+    for line in lines:
+        task_match = TASK_TIMING_PATTERN.search(line)
+        if task_match is not None:
+            record: dict[str, int | float] = {
+                "elapsed_ms": float(task_match.group("elapsed_ms")),
+                "queue_ms": float(task_match.group("queue_ms")),
+                "data_system_ms": float(task_match.group("data_system_ms")),
+                "lmcache_ms": float(task_match.group("lmcache_ms")),
+                "keys": int(task_match.group("keys")),
+            }
+            if task_match.group("bytes") is not None:
+                record["bytes"] = int(task_match.group("bytes"))
+            records[group_key("YuanrongL2Adapter", task_match.group("op"))].append(
+                record
+            )
+            continue
+
+        sdk_match = SDK_TIMING_PATTERN.search(line)
+        if sdk_match is None:
+            continue
+        backend = normalize_backend_name(sdk_match.group("backend"))
+        key = group_key(backend, sdk_match.group("op"))
+        sdk_record: dict[str, int | float] = {
+            "elapsed_ms": float(sdk_match.group("elapsed_ms"))
+        }
+        if sdk_match.group("bytes") is not None:
+            sdk_record["bytes"] = int(sdk_match.group("bytes"))
+        records[key].append(sdk_record)
+    return dict(records)
+
+
+def percentile(values: list[float], percent: float) -> float:
+    """Return the nearest-rank percentile of ``values``."""
+    if not values:
+        return 0.0
+    sorted_values = sorted(values)
+    rank = math.ceil(percent / 100 * len(sorted_values))
+    index = min(max(rank - 1, 0), len(sorted_values) - 1)
+    return sorted_values[index]
+
+
+def summarize(records: list[dict[str, int | float]]) -> dict[str, int | float]:
+    """Summary statistics of a group of timing records."""
+    elapsed_values = [float(record["elapsed_ms"]) for record in records]
+    total_elapsed = sum(elapsed_values)
+    total_bytes = sum(int(record.get("bytes", 0)) for record in records)
+    count = len(elapsed_values)
+    throughput_mb_s = 0.0
+    if total_elapsed > 0:
+        throughput_mb_s = total_bytes / BYTES_PER_MB / (total_elapsed / 1000)
+    return {
+        "count": count,
+        "avg_ms": total_elapsed / count if count else 0.0,
+        "p50_ms": percentile(elapsed_values, 50),
+        "p90_ms": percentile(elapsed_values, 90),
+        "p95_ms": percentile(elapsed_values, 95),
+        "p99_ms": percentile(elapsed_values, 99),
+        "max_ms": max(elapsed_values) if elapsed_values else 0.0,
+        "total_mb": total_bytes / BYTES_PER_MB,
+        "throughput_mb_s": throughput_mb_s,
+    }
+
+
+def summarize_tasks(
+    records: list[dict[str, int | float]],
+) -> dict[str, int | float]:
+    """Summarize adapter task records, adding the average of each time part."""
+    summary = summarize(records)
+    count = len(records)
+    for name in ("queue_ms", "data_system_ms", "lmcache_ms"):
+        total = sum(float(record[name]) for record in records)
+        summary[f"avg_{name}"] = total / count if count else 0.0
+    return summary
+
+
+def merge_records(
+    records_by_group: dict[str, list[dict[str, int | float]]],
+) -> list[dict[str, int | float]]:
+    """Concatenate the records of several groups."""
+    merged: list[dict[str, int | float]] = []
+    for records in records_by_group.values():
+        merged.extend(records)
+    return merged
+
+
+def format_table(
+    summaries: dict[str, dict[str, int | float]],
+    label: str,
+    columns: Sequence[str],
+) -> str:
+    """Format the summaries as a plain-text table with a leading label column."""
+    headers = [label, *columns]
+    rows = []
+    for group, summary in summaries.items():
+        cells = [group]
+        for column in columns:
+            value = summary[column]
+            cells.append(str(value) if column == "count" else f"{float(value):.3f}")
+        rows.append(cells)
+    widths = [len(header) for header in headers]
+    for row in rows:
+        widths = [
+            max(width, len(cell)) for width, cell in zip(widths, row, strict=True)
+        ]
+    lines = [
+        "  ".join(
+            header.ljust(width) for header, width in zip(headers, widths, strict=True)
+        )
+    ]
+    lines.append("  ".join("-" * width for width in widths))
+    lines.extend(
+        "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True))
+        for row in rows
+    )
+    return "\n".join(lines)
+
+
+def read_file_lines(path: Path) -> Iterable[str]:
+    """Yield the lines of a text file, ignoring decoding errors."""
+    with path.open("r", encoding="utf-8", errors="ignore") as file:
+        yield from file
+
+
+def collect_records(
+    args: argparse.Namespace,
+) -> dict[str, list[dict[str, int | float]]]:
+    """Read the timing records of the paths or of stdin."""
+    records_by_group: dict[str, list[dict[str, int | float]]] = defaultdict(list)
+    if not args.paths or args.paths == ["-"]:
+        parsed = parse_lines(sys.stdin)
+        for group, records in parsed.items():
+            records_by_group[group].extend(records)
+        return dict(records_by_group)
+
+    for path in iter_input_paths(args.paths, args.recursive):
+        parsed = parse_lines(read_file_lines(path))
+        for group, records in parsed.items():
+            records_by_group[group].extend(records)
+    return dict(records_by_group)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line tool and return its exit code."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Summarize Yuanrong SDK call, YuanrongL2Adapter task and "
+            "AscendStoreConnector backend latency from service logs."
+        )
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help="Log files, directories, globs, or '-' for stdin.",
+    )
+    parser.add_argument(
+        "--recursive", action="store_true", help="Recursively scan directories."
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Print JSON instead of tables."
+    )
+    args = parser.parse_args(argv)
+
+    records_by_group = collect_records(args)
+    if not records_by_group:
+        print("No KVC timing records found.", file=sys.stderr)
+        return 1
+
+    sdk_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if not group.startswith(TASK_GROUP_PREFIX)
+    }
+    task_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group.startswith(TASK_GROUP_PREFIX)
+    }
+
+    sdk_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize(records) for group, records in sdk_records.items()
+    }
+    if sdk_records:
+        sdk_summaries["overall"] = summarize(merge_records(sdk_records))
+    task_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_tasks(records) for group, records in task_records.items()
+    }
+    if task_records:
+        task_summaries["overall"] = summarize_tasks(merge_records(task_records))
+
+    if args.json:
+        print(
+            json.dumps(
+                {"sdk": sdk_summaries, "tasks": task_summaries},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    sections: list[str] = []
+    if sdk_summaries:
+        sections.append(
+            "Yuanrong SDK call timings:\n"
+            + format_table(sdk_summaries, "backend/op", _SDK_COLUMNS)
+        )
+    if task_summaries:
+        sections.append(
+            "Yuanrong adapter task timings "
+            "(queue + data_system + lmcache = total):\n"
+            + format_table(task_summaries, "adapter/op", _TASK_COLUMNS)
+        )
+    print("\n\n".join(sections))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

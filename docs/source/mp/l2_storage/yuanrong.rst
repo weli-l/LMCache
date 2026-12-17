@@ -93,6 +93,27 @@ when vLLM starts the LMCache server itself.
   during a run means the yuanrong worker rejected or could not serve
   operations.
 
+**Latency logs:**
+
+Every yuanrong SDK call and every adapter task logs its duration at
+``INFO``, for example ``Yuanrong store_kvc took 12.345 ms,
+bytes=67108864`` and ``YuanrongL2Adapter store task 3 took 13.000 ms
+(queue 0.100 ms, data_system 12.000 ms, lmcache 0.900 ms), keys=1,
+bytes=67108864``.  ``queue`` is the wait for a worker thread,
+``data_system`` the sum of the SDK calls of the task, and ``lmcache`` the
+rest of the task; the three add up to the total.  Summarize the lines
+with:
+
+.. code-block:: bash
+
+    python -m lmcache.tools.yuanrong_latency_stats /path/to/server.log
+
+The tool prints per-operation count, average, percentiles and throughput
+for the SDK calls and for the adapter tasks (``--json`` for JSON).  It
+also reads the ``<Backend> exists/load_kvc/store_kvc took ...`` lines of
+the AscendStoreConnector backends of vLLM-Ascend, so the SDK call
+latencies of both stacks can be compared directly.
+
 .. note::
 
    The yuanrong SDK runs each call in C++ while holding the GIL, so no

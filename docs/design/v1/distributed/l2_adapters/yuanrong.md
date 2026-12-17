@@ -161,6 +161,40 @@ A call that waits for the worker is bounded by `request_timeout_ms`
 (9000 ms by default). Lower it when the server must stay responsive
 while a worker is unreachable.
 
+## Latency logging
+
+Every SDK call and every adapter task logs its duration at INFO, so a slow
+transfer can be attributed to the yuanrong worker or to the adapter.
+
+| Log line | Emitted |
+|---|---|
+| `Yuanrong exists took %.3f ms, keys=%d` | once per `exist` call of a lookup task |
+| `Yuanrong load_kvc took %.3f ms, bytes=%d` | once per `get` call of a load task |
+| `Yuanrong store_kvc took %.3f ms, bytes=%d` | once per `mset` call of a store task |
+| `YuanrongL2Adapter <op> task %d took %.3f ms (queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), keys=%d[, bytes=%d]` | once per task |
+
+The call lines match the lines that the AscendStoreConnector backends of
+vLLM-Ascend log, so the logs of both stacks can be summarized by the same
+tool.  `bytes` of a call line is the payload size of the keys in that
+call, also when the call fails; a call line is logged in a `finally`, so a
+failed call logs its duration too.
+
+The task line splits the task time into three parts that add up to the
+total:
+
+- `queue`: from the `submit_*_task` call until a worker thread starts the
+  task.  It grows when the worker threads are busy, for example because
+  another thread holds the GIL in an SDK call.
+- `data_system`: the sum of the SDK call times of the task.
+- `lmcache`: the rest of the task: key encoding, batch splitting, copies
+  from the SDK buffers into the L1 objects, lock bookkeeping and listener
+  notifications.
+
+`python -m lmcache.tools.yuanrong_latency_stats <log files or ->` parses
+both kinds of lines and prints per-operation count, average, percentiles
+and throughput; `--json` prints the same summary as JSON.  The tool also
+parses the Mooncake and Memcache backend lines of vLLM-Ascend logs.
+
 ## Error model
 
 The SDK reports a failed call as `RuntimeError`. Each task handles its
