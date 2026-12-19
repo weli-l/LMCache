@@ -397,7 +397,7 @@ B 节点的 `lmcache server` 是刚启动的，本地缓存是空的，所以如
 
 ## 场景 7：时延打点（区分 LMCache 时延与 data-system 时延）
 
-**验证内容**：adapter 在 `lmcache server` 日志里为每次 yuanrong SDK 调用和每个 adapter 任务记录了耗时；engine 侧和 server 侧也记录了 lookup、RPC 往返和 retrieve 拆分的耗时。用汇总工具读日志，看时间花在 engine、engine 与 server 之间的 RPC、server 的 L1 读/H2D，还是 yuanrong（data-system）。
+**验证内容**：adapter 在 `lmcache server` 日志里为每次 yuanrong SDK 调用和每个 adapter 任务记录了耗时；engine 侧和 server 侧也记录了 lookup、RPC 往返、retrieve 拆分以及 H2D/D2H 设备拷贝的耗时。用汇总工具读日志，看时间花在 engine、engine 与 server 之间的 RPC、server 的 L1 读/H2D/D2H，还是 yuanrong（data-system）。
 
 **操作**：
 
@@ -422,6 +422,8 @@ Yuanrong load_kvc took 12.345 ms, bytes=67108864
 Yuanrong store_kvc took 13.000 ms, bytes=67108864
 YuanrongL2Adapter store task 3 took 14.100 ms (queue 0.100 ms, data_system 13.000 ms, lmcache 1.000 ms), keys=1, bytes=67108864
 Retrieved 512 tokens in 0.125 seconds (l1_read 25.000 ms, h2d 75.000 ms, other 25.000 ms), bytes=2000000
+LMCacheServer H2D transfer took 80.000 ms (bytes=2000000, tokens=512), request_id=...
+LMCacheServer D2H transfer took 60.000 ms (bytes=2000000, tokens=512), request_id=...
 Prefetch request completed (L1+L2): 4/5 retained keys (1 L1, 3 L2) in 12.5 ms (external_request_id=..., prefetch_request_id=...)
 ```
 
@@ -440,6 +442,8 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
   - engine lookup（`lookup`）：带 `avg_hit_tokens`、`avg_lookup_rpc_ms`、`avg_status_rpc_ms`、`avg_status_calls`；
   - engine RPC 与 retrieve 等待（`connector`）：`LMCacheMP/store_rpc`、`LMCacheMP/retrieve_rpc`、`LMCacheMP/retrieve`；
   - server retrieve（`server_retrieve`）：带 `avg_l1_read_ms`、`avg_h2d_ms`、`avg_other_ms`、`avg_tokens`；
+  - server H2D 设备拷贝（`server_h2d`）：带 `avg_ms`、`avg_tokens`、`throughput_mb_s`；
+  - server D2H 设备拷贝（`server_d2h`）：带 `avg_ms`、`avg_tokens`、`throughput_mb_s`；
   - server prefetch（`server_prefetch`）：带 `avg_keys`、`avg_requested_keys`、`avg_l1_keys`、`avg_l2_keys`。
 - 字段含义：
   - `Yuanrong <操作> took ... ms`：单次 yuanrong SDK 调用耗时，即 data-system 时延。跨节点读取时包含从持有数据的节点取回数据的时间。调用报错时这行也会输出。
@@ -451,11 +455,14 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
   - `LMCacheMP store/retrieve RPC took ...`：engine 侧看到的 store / retrieve RPC 往返时间。
   - `LMCacheMP retrieve finished in ...`：一次 retrieve 从提交到 worker 在 `get_finished` / `get_finished_with_lazy_offload` 里观察到完成的总等待时间。
   - server retrieve 行：`l1_read` 是读存储的时间，`h2d` 是把异步 H2D 拷贝提交下去的时间，`other` 是总耗时减去前两项；真正设备完成的等待体现在 engine 侧的 `LMCacheMP retrieve finished`。
+  - `LMCacheServer H2D/D2H transfer took ...`：server 在设备 stream 上围绕每个 `transfer_object_group` / `transfer_unfull_chunk` 调用记录一对计时 event，等 stream 执行完后在回调里把同一操作的各对 event 耗时相加，得到纯设备 stream 上的 H2D/D2H 拷贝时间；不含 L1 读、producer event 等待和 Python 调用间隙。只在 INFO 日志开启时记录计时 event。
 - 判断方法：
   - `data_system` 占比大：时延在 yuanrong worker 或跨节点取数，需要查 worker 和网络；
   - `lmcache` 占比大：时延在 adapter 内部，比如从 SDK 缓冲区到 L1 的拷贝；
   - `queue` 占比大：线程池线程不够用，或者某个 SDK 调用持有 GIL 时其他线程在等；
   - engine 侧 `retrieve finished` 远大于 `retrieve RPC`：时间在 server 处理或设备等待上，再对照 server retrieve 行的 `l1_read`、`h2d` 和 `other`；
+  - server retrieve 行 `h2d`（CPU 提交耗时）小但 `LMCacheServer H2D transfer` 大：时间花在实际设备 H2D 拷贝完成上；
+  - `LMCacheServer D2H transfer` 大：store 侧设备 D2H 拷贝慢，会拖慢后续 store/finish 回调；
   - `lookup took` 大而 `lookup_rpc`/`status_rpc` 小：时间花在等调度器调度检查或请求到达，不在 RPC 本身。
 - 如果没有看到这些日志行，检查 `LMCACHE_LOG_LEVEL` 是否被设成了 WARNING 或更高。
 
@@ -487,4 +494,4 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
 | 4 | B 节点查找 `found=8/8`，读回 `loaded=8/8` | |
 | 5 | `/status` 里 `is_healthy` 为 `true` | |
 | 6（可选） | B 节点 `L2 hits (tokens)` 大于 0，回答与 A 节点一致 | |
-| 7 | 工具输出两张表，能看到 SDK 调用与 adapter 任务各段耗时 | |
+| 7 | 工具输出多张表，能看到 SDK 调用、adapter 任务、engine/server 及 H2D/D2H 各段耗时 | |

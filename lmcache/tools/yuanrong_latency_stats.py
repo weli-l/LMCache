@@ -6,8 +6,9 @@ adapter task, split into queue, data-system and LMCache time.  The
 AscendStoreConnector backends of vLLM-Ascend log the same ``<Backend> <op>
 took ...`` lines, so the same tool reads the logs of both stacks and its SDK
 call groups can be compared directly.  The tool also reads the multiprocess
-engine lookup, RPC and retrieve-wait lines plus the LMCache server retrieve
-and prefetch lines, which split a request into engine, RPC and server time.
+engine lookup, RPC and retrieve-wait lines plus the LMCache server retrieve,
+H2D/D2H transfer and prefetch lines, which split a request into engine, RPC
+and server time.
 
 Usage::
 
@@ -77,6 +78,13 @@ PREFETCH_TIMING_PATTERN = re.compile(
     r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms"
 )
 
+TRANSFER_TIMING_PATTERN = re.compile(
+    r"LMCacheServer\s+(?P<direction>H2D|D2H)\s+transfer\s+took\s+"
+    r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms\s+"
+    r"\(bytes=(?P<bytes>\d+),\s+tokens=(?P<tokens>\d+)\),\s+"
+    r"request_id=\S+"
+)
+
 BYTES_PER_MB = 1000 * 1000
 TASK_GROUP_PREFIX = "YuanrongL2Adapter/"
 LOOKUP_GROUP = "LMCacheMP/lookup"
@@ -87,6 +95,12 @@ CONNECTOR_GROUPS = (
 )
 SERVER_RETRIEVE_GROUP = "LMCacheServer/retrieve"
 SERVER_PREFETCH_GROUP = "LMCacheServer/prefetch"
+SERVER_H2D_GROUP = "LMCacheServer/h2d"
+SERVER_D2H_GROUP = "LMCacheServer/d2h"
+SERVER_TRANSFER_GROUPS = {
+    "H2D": SERVER_H2D_GROUP,
+    "D2H": SERVER_D2H_GROUP,
+}
 _SDK_COLUMNS = (
     "count",
     "avg_ms",
@@ -153,6 +167,18 @@ _PREFETCH_COLUMNS = (
     "avg_l1_keys",
     "avg_l2_keys",
 )
+_TRANSFER_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "avg_tokens",
+    "total_mb",
+    "throughput_mb_s",
+)
 
 
 def normalize_backend_name(name: str) -> str:
@@ -195,8 +221,8 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
         Mooncake and Memcache backends), adapter tasks as
         ``YuanrongL2Adapter/lookup``, ``/load`` and ``/store``, engine
         timings as ``LMCacheMP/lookup``, ``/retrieve_rpc``, ``/store_rpc``
-        and ``/retrieve``, and server timings as ``LMCacheServer/retrieve``
-        and ``/prefetch``.
+        and ``/retrieve``, and server timings as ``LMCacheServer/retrieve``,
+        ``/h2d``, ``/d2h`` and ``/prefetch``.
     """
     records: dict[str, list[dict[str, int | float]]] = defaultdict(list)
     for line in lines:
@@ -250,6 +276,17 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
                     "requested_keys": int(prefetch_match.group("requested_keys")),
                     "l1_keys": int(prefetch_match.group("l1_keys")),
                     "l2_keys": int(prefetch_match.group("l2_keys")),
+                }
+            )
+            continue
+
+        transfer_match = TRANSFER_TIMING_PATTERN.search(line)
+        if transfer_match is not None:
+            records[SERVER_TRANSFER_GROUPS[transfer_match.group("direction")]].append(
+                {
+                    "elapsed_ms": float(transfer_match.group("elapsed_ms")),
+                    "bytes": int(transfer_match.group("bytes")),
+                    "tokens": int(transfer_match.group("tokens")),
                 }
             )
             continue
@@ -408,8 +445,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         description=(
             "Summarize Yuanrong SDK call, YuanrongL2Adapter task, "
             "AscendStoreConnector backend, multiprocess engine lookup/RPC/"
-            "retrieve-wait and LMCache server retrieve/prefetch latency "
-            "from service logs."
+            "retrieve-wait and LMCache server retrieve/H2D/D2H/prefetch "
+            "latency from service logs."
         )
     )
     parser.add_argument(
@@ -450,9 +487,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         for group, records in sorted(records_by_group.items())
         if group == SERVER_PREFETCH_GROUP
     }
+    server_h2d_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group == SERVER_H2D_GROUP
+    }
+    server_d2h_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group == SERVER_D2H_GROUP
+    }
     other_groups = (
         set(records_by_group)
-        - {LOOKUP_GROUP, SERVER_RETRIEVE_GROUP, SERVER_PREFETCH_GROUP}
+        - {
+            LOOKUP_GROUP,
+            SERVER_RETRIEVE_GROUP,
+            SERVER_PREFETCH_GROUP,
+            SERVER_H2D_GROUP,
+            SERVER_D2H_GROUP,
+        }
         - set(CONNECTOR_GROUPS)
     )
     sdk_records = {
@@ -518,6 +571,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         server_prefetch_summaries["overall"] = summarize_parts(
             merge_records(server_prefetch_records), server_prefetch_fields
         )
+    server_transfer_fields = ("tokens",)
+    server_h2d_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_parts(records, server_transfer_fields)
+        for group, records in server_h2d_records.items()
+    }
+    if server_h2d_records:
+        server_h2d_summaries["overall"] = summarize_parts(
+            merge_records(server_h2d_records), server_transfer_fields
+        )
+    server_d2h_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_parts(records, server_transfer_fields)
+        for group, records in server_d2h_records.items()
+    }
+    if server_d2h_records:
+        server_d2h_summaries["overall"] = summarize_parts(
+            merge_records(server_d2h_records), server_transfer_fields
+        )
 
     if args.json:
         print(
@@ -529,6 +599,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "connector": connector_summaries,
                     "server_retrieve": server_retrieve_summaries,
                     "server_prefetch": server_prefetch_summaries,
+                    "server_h2d": server_h2d_summaries,
+                    "server_d2h": server_d2h_summaries,
                 },
                 indent=2,
                 sort_keys=True,
@@ -567,6 +639,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         sections.append(
             "LMCache server prefetch timings:\n"
             + format_table(server_prefetch_summaries, "name", _PREFETCH_COLUMNS)
+        )
+    if server_h2d_summaries:
+        sections.append(
+            "LMCache server H2D transfer timings:\n"
+            + format_table(server_h2d_summaries, "name", _TRANSFER_COLUMNS)
+        )
+    if server_d2h_summaries:
+        sections.append(
+            "LMCache server D2H transfer timings:\n"
+            + format_table(server_d2h_summaries, "name", _TRANSFER_COLUMNS)
         )
     print("\n\n".join(sections))
     return 0

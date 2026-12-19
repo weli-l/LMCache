@@ -26,6 +26,10 @@ Key log messages:
    * - INFO
      - ``Retrieved N tokens in X seconds (l1_read N ms, h2d N ms, other N ms), bytes=...``
    * - INFO
+     - ``LMCacheServer H2D transfer took N ms (bytes=..., tokens=...), request_id=...``
+   * - INFO
+     - ``LMCacheServer D2H transfer took N ms (bytes=..., tokens=...), request_id=...``
+   * - INFO
      - ``Prefetch request completed (L1+L2): N/M retained keys (...) in N ms``
    * - INFO
      - ``LMCacheMP lookup took N ms (hit_tokens=..., lookup_rpc ..., status_rpc ...), request_id=...``

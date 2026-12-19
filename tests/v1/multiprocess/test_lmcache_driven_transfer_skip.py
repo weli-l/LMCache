@@ -19,6 +19,7 @@ import pytest
 
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
@@ -182,6 +183,7 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
 
     ctx.storage_manager.unsafe_read = MagicMock(side_effect=fake_read)
     module._ctx = ctx
+    module._pending_transfer_timings = {}
 
     transfer_calls: list[tuple[int, list]] = []
 
@@ -687,6 +689,116 @@ def test_retrieve_logs_l1_read_h2d_and_other_time(monkeypatch):
     assert messages == [
         "Retrieved 512 tokens in 0.375 seconds "
         "(l1_read 125.000 ms, h2d 250.000 ms, other 0.000 ms), bytes=20"
+    ]
+
+
+def test_retrieve_logs_h2d_device_transfer_timing(monkeypatch):
+    queued: list[tuple[str, bytes]] = []
+
+    def record(stream_ptr: int, kind: str, payload: bytes) -> None:
+        assert stream_ptr == 123
+        queued.append((kind, payload))
+
+    def drain() -> list[tuple[str, bytes]]:
+        result = list(queued)
+        queued.clear()
+        return result
+
+    monkeypatch.setattr(
+        native_completion,
+        "_device_ops",
+        SimpleNamespace(
+            record_completion_on_stream=record, drain_recorded_completions=drain
+        ),
+    )
+    monkeypatch.setattr(
+        native_completion.DeviceHostFuncDispatcher, "start", lambda self: None
+    )
+    storage_manager = MagicMock()
+    keys = ["g0c0", "g0c1"]
+    storage_manager.unsafe_read.return_value = (
+        keys,
+        [MagicMock(get_size=MagicMock(return_value=10)) for _ in keys],
+    )
+    storage_manager.prepare_read_completion.return_value = []
+    ctx = SimpleNamespace(
+        default_chunk_size=128,
+        null_block_id=0,
+        storage_manager=storage_manager,
+        event_bus=MagicMock(),
+        resolve_obj_keys=lambda key, gids: [keys],
+        resolve_unfull_chunk_obj_keys=lambda *args: [],
+        get_read_owners=lambda request_id: None,
+    )
+    module = LMCacheDrivenTransferModule(ctx)
+    cache_context = MagicMock()
+    cache_context.device = "cpu"
+    cache_context.stream = MagicMock()
+    cache_context.cupy_stream.ptr = 123
+    cache_context.calculate_num_blocks.return_value = 1
+    cache_context.max_batch_size = 8
+    cache_context.hold_imported_event.return_value = 7
+    cache_context.kv_layer_groups_manager = SimpleNamespace(
+        num_object_groups=1,
+        num_kernel_groups=1,
+        object_groups=[],
+        get_attn_desc=lambda: SimpleNamespace(
+            num_chunks_in_sw=[-1], group_kinds=("attention",)
+        ),
+    )
+    entry = SimpleNamespace(
+        cache_context=cache_context,
+        model_name="m",
+        chunk_size=256,
+        event_backend=MagicMock(),
+    )
+    monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
+    monkeypatch.setattr(mod, "downsample_and_stage_block_ids", lambda cc, ids: ids)
+    monkeypatch.setattr(mod, "Event", MagicMock())
+
+    class _TimingEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            assert enable_timing is True
+
+        def record(self, stream: Any) -> None:
+            pass
+
+        def elapsed_time(self, end: Any) -> float:
+            return 2.5
+
+    fake_torch_dev = MagicMock()
+    fake_torch_dev.Event.side_effect = lambda **kwargs: _TimingEvent(**kwargs)
+    monkeypatch.setattr(mod, "torch_dev", fake_torch_dev)
+    messages: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Handler()
+    logger = logging.getLogger(mod.__name__)
+    original_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        _handle, ok = module.retrieve(
+            key=SimpleNamespace(
+                request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            ),
+            instance_id=1,
+            gpu_block_ids=[[1, 2]],
+            event_ipc_handle=b"x",
+        )
+        assert ok is True
+        module.close()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+
+    timing_lines = [m for m in messages if " transfer took " in m]
+    assert timing_lines == [
+        "LMCacheServer H2D transfer took 2.500 ms (bytes=20, tokens=512), "
+        "request_id=req"
     ]
 
 

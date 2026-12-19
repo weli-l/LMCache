@@ -2,8 +2,11 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Sequence
+import logging
 import threading
 import time
 
@@ -65,6 +68,40 @@ from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class _TransferTiming:
+    """Device stream timing events accumulated for one H2D or D2H operation."""
+
+    direction: str
+    request_id: str
+    total_bytes: int = 0
+    num_tokens: int = 0
+    event_pairs: list[tuple[Any, Any]] = field(default_factory=list)
+
+
+@contextmanager
+def _timed_transfer_events(
+    stream: Any, timing: _TransferTiming | None
+) -> Iterator[None]:
+    """Record timing events on ``stream`` around one device transfer call.
+
+    A no-op when ``timing`` is ``None`` (INFO logging disabled). The end
+    event is recorded even if the transfer raises; callers discard the timing
+    of a failed operation.
+    """
+    if timing is None:
+        yield
+        return
+    start = torch_dev.Event(enable_timing=True)
+    end = torch_dev.Event(enable_timing=True)
+    start.record(stream)
+    try:
+        yield
+    finally:
+        end.record(stream)
+        timing.event_pairs.append((start, end))
 
 
 def get_layout_desc(
@@ -257,6 +294,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # ops -- never across context creation, layout-registry calls, or
         # empty_cache (leaf-lock invariant: no thread holds two locks).
         self._lock = threading.Lock()
+        self._pending_transfer_timings: dict[str, _TransferTiming] = {}
 
         # Route finish_write / finish_read_prefetched through a C++ host
         # callback so the driver thread doesn't acquire the GIL.
@@ -285,6 +323,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             "release_imported_event",
             self._release_imported_event,
             payload_type=tuple[int, int],
+        )
+        self._device_host_func_dispatcher.register(
+            "log_transfer_timing",
+            self._log_transfer_timing,
+            payload_type=str,
         )
         self._device_host_func_dispatcher.start()
 
@@ -503,6 +546,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # Stop the drain thread before storage_manager.close() so any
         # in-flight completions reach a live storage manager.
         self._device_host_func_dispatcher.stop()
+        self._pending_transfer_timings.clear()
 
         with self._lock:
             entries = list(self._cache_contexts.values())
@@ -923,6 +967,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     },
                 ),
             )
+            timing = (
+                _TransferTiming(direction="D2H", request_id=key.request_id)
+                if logger.isEnabledFor(logging.INFO)
+                else None
+            )
 
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
@@ -965,16 +1014,19 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     ]
 
                     # NOTE: batch_size must stay 1 for store.
-                    cache_context.transfer_object_group(
-                        block_ids_per_group_gpu,
-                        memory_objs,
-                        object_group_id=obj_group_id,
-                        batch_size=1,
-                        skip_first_n_tokens=0,
-                        direction=lmcache_native.TransferDirection.D2H,
-                        transfer_key=transfer_key,
-                        block_ids_host=gpu_block_ids,
-                    )
+                    with _timed_transfer_events(
+                        cache_context.stream, timing if reserved_dict else None
+                    ):
+                        cache_context.transfer_object_group(
+                            block_ids_per_group_gpu,
+                            memory_objs,
+                            object_group_id=obj_group_id,
+                            batch_size=1,
+                            skip_first_n_tokens=0,
+                            direction=lmcache_native.TransferDirection.D2H,
+                            transfer_key=transfer_key,
+                            block_ids_host=gpu_block_ids,
+                        )
 
                 if unfull_obj_keys:
                     unfull_reserved = self._store_unfull_chunk_objects(
@@ -984,6 +1036,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         unfull_block_ids,
                         l1_owners,
                         chunk_size,
+                        timing,
                     )
                     all_dict.update(unfull_reserved)
                     total_bytes += sum(
@@ -1044,6 +1097,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         },
                     ),
                 )
+                if num_tokens:
+                    self._queue_transfer_timing(
+                        cache_context,
+                        timing,
+                        transfer_key,
+                        total_bytes,
+                        num_tokens,
+                    )
 
         ed = time.perf_counter()
         if num_tokens:
@@ -1229,6 +1290,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
             gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
         )
+        timing = (
+            _TransferTiming(direction="H2D", request_id=key.request_id)
+            if logger.isEnabledFor(logging.INFO)
+            else None
+        )
 
         with (
             torch_dev.device(cache_context.device),
@@ -1339,16 +1405,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     # None-pad the skipped prefix so block-id slicing is unchanged.
                     memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
                     transfer_start = time.perf_counter()
-                    cache_context.transfer_object_group(
-                        block_ids_per_group_gpu,
-                        memory_objs,
-                        object_group_id=obj_group_id,
-                        batch_size=cache_context.max_batch_size,
-                        skip_first_n_tokens=skip_first_n_tokens,
-                        direction=lmcache_native.TransferDirection.H2D,
-                        transfer_key=transfer_key,
-                        block_ids_host=gpu_block_ids,
-                    )
+                    with _timed_transfer_events(cache_context.stream, timing):
+                        cache_context.transfer_object_group(
+                            block_ids_per_group_gpu,
+                            memory_objs,
+                            object_group_id=obj_group_id,
+                            batch_size=cache_context.max_batch_size,
+                            skip_first_n_tokens=skip_first_n_tokens,
+                            direction=lmcache_native.TransferDirection.H2D,
+                            transfer_key=transfer_key,
+                            block_ids_host=gpu_block_ids,
+                        )
                     h2d_seconds += time.perf_counter() - transfer_start
                     prefetched_keys.extend(in_window_keys)
                 if retrieve_succeeded and unfull_retained_keys:
@@ -1365,6 +1432,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             unfull_block_ids,
                             max(0, skip_first_n_tokens - num_chunks * chunk_size),
                             chunk_size,
+                            timing,
                         )
                     )
                     total_bytes += unfull_bytes
@@ -1418,6 +1486,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 h2d_seconds * 1000,
                 other_seconds * 1000,
                 total_bytes,
+            )
+            self._queue_transfer_timing(
+                cache_context,
+                timing,
+                transfer_key,
+                total_bytes,
+                num_tokens,
             )
 
         return (
@@ -1502,6 +1577,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         block_ids: list[list[int]],
         l1_owners: dict[ObjectKey, int],
         chunk_size: int,
+        timing: _TransferTiming | None,
     ) -> dict[ObjectKey, MemoryObj]:
         """Reserve and copy out one object per object group for an unfull chunk.
 
@@ -1519,6 +1595,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             l1_owners: Transaction owners, captured before each copy for abort
                 after the stream drains. Uncaptured reservations retain write TTL.
             chunk_size: Effective logical tokens per registered chunk.
+            timing: Device timing accumulator for the enclosing store, if any.
 
         Returns:
             The reserved objects, keyed by object key.
@@ -1569,16 +1646,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # Unreserved: already resident or out of memory.
             if memory_obj is None:
                 continue
-            transfer_unfull_chunk(
-                cache_context,
-                block_ids_gpu,
-                skip_blocks,
-                lead_blocks,
-                memory_obj,
-                obj_group_id,
-                object_buffer,
-                lmcache_native.TransferDirection.D2H,
-            )
+            with _timed_transfer_events(cache_context.stream, timing):
+                transfer_unfull_chunk(
+                    cache_context,
+                    block_ids_gpu,
+                    skip_blocks,
+                    lead_blocks,
+                    memory_obj,
+                    obj_group_id,
+                    object_buffer,
+                    lmcache_native.TransferDirection.D2H,
+                )
         return reserved
 
     def _retrieve_unfull_chunk_objects(
@@ -1590,6 +1668,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         block_ids: list[list[int]],
         skip_first_n_tokens: int,
         chunk_size: int,
+        timing: _TransferTiming | None,
     ) -> tuple[int, float, float]:
         """Copy an unfull chunk's read-locked objects into the GPU blocks.
 
@@ -1606,6 +1685,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             skip_first_n_tokens: Leading tokens of the unfull chunk not to
                 write: the engine's prefix cache holds them in shared blocks.
             chunk_size: Effective logical tokens per registered chunk.
+            timing: Device timing accumulator for the enclosing retrieve, if any.
 
         Returns:
             The bytes copied, the seconds spent in the storage read, and the
@@ -1640,19 +1720,66 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for obj_group_id, memory_obj, object_buffer in zip(
             obj_group_ids, memory_objs, object_buffers, strict=True
         ):
-            transfer_unfull_chunk(
-                cache_context,
-                block_ids_gpu,
-                skip_blocks,
-                lead_blocks,
-                memory_obj,
-                obj_group_id,
-                object_buffer,
-                lmcache_native.TransferDirection.H2D,
-            )
+            with _timed_transfer_events(cache_context.stream, timing):
+                transfer_unfull_chunk(
+                    cache_context,
+                    block_ids_gpu,
+                    skip_blocks,
+                    lead_blocks,
+                    memory_obj,
+                    obj_group_id,
+                    object_buffer,
+                    lmcache_native.TransferDirection.H2D,
+                )
         h2d_seconds = time.perf_counter() - transfer_start
         return (
             sum(memory_obj.get_size() for memory_obj in memory_objs),
             l1_read_seconds,
             h2d_seconds,
+        )
+
+    def _queue_transfer_timing(
+        self,
+        cache_context: BaseCacheContext,
+        timing: _TransferTiming | None,
+        transfer_key: str,
+        total_bytes: int,
+        num_tokens: int,
+    ) -> None:
+        """Schedule the transfer timing log once the stream reaches its end.
+
+        Args:
+            cache_context: The worker's cache context.
+            timing: Accumulated timing events, or ``None`` when INFO logging
+                is disabled.
+            transfer_key: Stream-operation key used to find the timing when the
+                host callback runs.
+            total_bytes: Bytes copied by the operation.
+            num_tokens: Tokens transferred by the operation.
+        """
+        if timing is None or not timing.event_pairs or num_tokens <= 0:
+            return
+        timing.total_bytes = total_bytes
+        timing.num_tokens = num_tokens
+        self._pending_transfer_timings[transfer_key] = timing
+        submit_callback_to_stream(
+            cache_context.cupy_stream, "log_transfer_timing", transfer_key
+        )
+
+    def _log_transfer_timing(self, transfer_key: str) -> None:
+        """Log the summed device transfer time of one completed operation.
+
+        Args:
+            transfer_key: Stream-operation key queued by ``_queue_transfer_timing``.
+        """
+        timing = self._pending_transfer_timings.pop(transfer_key)
+        elapsed_ms = sum(start.elapsed_time(end) for start, end in timing.event_pairs)
+        logger.info(
+            "LMCacheServer %s transfer took %.3f ms (bytes=%d, tokens=%d), "
+            "request_id=%s",
+            timing.direction,
+            elapsed_ms,
+            timing.total_bytes,
+            timing.num_tokens,
+            timing.request_id,
         )

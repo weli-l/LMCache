@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
+import logging
 
 # Third Party
 import msgspec
@@ -32,6 +33,14 @@ from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 
 
+class _FakeTimingEvent:
+    def record(self, stream: Any) -> None:
+        pass
+
+    def elapsed_time(self, end: Any) -> float:
+        return 1.5
+
+
 @pytest.mark.parametrize("owner_count", [1, 2])
 @pytest.mark.parametrize("failure", ["none", "copy"])
 @pytest.mark.parametrize("unfull", [False, True])
@@ -40,6 +49,7 @@ def test_store_owner_callback_round_trip(
     owner_count: int,
     failure: Literal["none", "copy"],
     unfull: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Real reservations survive serialization and finish only after dispatch.
 
@@ -100,7 +110,9 @@ def test_store_owner_callback_round_trip(
     monkeypatch.setattr(
         native_completion.DeviceHostFuncDispatcher, "start", lambda self: None
     )
-    monkeypatch.setattr(transfer, "torch_dev", MagicMock())
+    fake_torch_dev = MagicMock()
+    fake_torch_dev.Event.side_effect = lambda **kwargs: _FakeTimingEvent()
+    monkeypatch.setattr(transfer, "torch_dev", fake_torch_dev)
     monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda cc, ids: ids)
     layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
     monkeypatch.setattr(transfer, "get_layout_desc", lambda *args, **kwargs: layout)
@@ -157,6 +169,7 @@ def test_store_owner_callback_round_trip(
         event_backend=backend,
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
+    caplog.set_level(logging.INFO, logger=transfer.__name__)
     try:
         _, succeeded = module.store(
             cast(
@@ -193,7 +206,10 @@ def test_store_owner_callback_round_trip(
         assert msgspec.msgpack.decode(release_encoded, type=tuple[int, int]) == (1, 7)
         # A failed store aborts every reservation once its copies drain,
         # routed by the owner each reservation had before any copy ran.
-        assert order == ["callback", "copy", "copy", "record", "callback"]
+        expected_order = ["callback", "copy", "copy", "record", "callback"]
+        if succeeded:
+            expected_order.append("callback")
+        assert order == expected_order
         kind, encoded = queued[1]
         assert kind == ("finish_write" if succeeded else "abort_write")
         payload = msgspec.msgpack.decode(encoded, type=dict[ObjectKey, int])
@@ -204,6 +220,19 @@ def test_store_owner_callback_round_trip(
         if not succeeded:
             assert all(obj.is_valid() for obj in copied)
         module.close()
+        timing_lines = [
+            record.getMessage()
+            for record in caplog.records
+            if " transfer took " in record.getMessage()
+        ]
+        if succeeded:
+            tokens = 1 if unfull else 2
+            assert timing_lines == [
+                "LMCacheServer D2H transfer took 3.000 ms "
+                f"(bytes=8192, tokens={tokens}), request_id=req"
+            ]
+        else:
+            assert timing_lines == []
         cache_context.release_imported_event.assert_called_once_with(7)
         for index, manager in enumerate(managers):
             # close() drained the queue: an aborted store left no staging behind.

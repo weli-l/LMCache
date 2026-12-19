@@ -219,6 +219,10 @@ _MP_TIMING_LINES = [
     "h2d 75.000 ms, other 25.000 ms), bytes=2000000",
     "Prefetch request completed (L1+L2): 4/5 retained keys (1 L1, 3 L2) "
     "in 12.5 ms (external_request_id=r1, prefetch_request_id=7)",
+    "LMCacheServer H2D transfer took 50.000 ms (bytes=2000000, tokens=512), "
+    "request_id=r1",
+    "LMCacheServer D2H transfer took 60.000 ms (bytes=1000000, tokens=256), "
+    "request_id=r2",
 ]
 
 
@@ -257,6 +261,8 @@ def test_parse_mp_connector_and_server_transfer_lines():
                 "l2_keys": 3,
             }
         ],
+        "LMCacheServer/h2d": [{"elapsed_ms": 50.0, "bytes": 2000000, "tokens": 512}],
+        "LMCacheServer/d2h": [{"elapsed_ms": 60.0, "bytes": 1000000, "tokens": 256}],
     }
 
 
@@ -307,6 +313,10 @@ def test_main_prints_connector_and_server_transfer_tables(tmp_path, capsys):
     assert "LMCacheMP/retrieve " in out
     assert "LMCacheServer/retrieve" in out
     assert "LMCacheServer/prefetch" in out
+    assert "LMCache server H2D transfer timings" in out
+    assert "LMCache server D2H transfer timings" in out
+    assert "LMCacheServer/h2d" in out
+    assert "LMCacheServer/d2h" in out
 
 
 def test_main_json_includes_connector_and_server_sections(tmp_path, capsys):
@@ -333,3 +343,10 @@ def test_main_json_includes_connector_and_server_sections(tmp_path, capsys):
     prefetch = output["server_prefetch"]["LMCacheServer/prefetch"]
     assert prefetch["avg_keys"] == 4.0
     assert prefetch["avg_l2_keys"] == 3.0
+    h2d = output["server_h2d"]["LMCacheServer/h2d"]
+    assert h2d["avg_ms"] == 50.0
+    assert h2d["avg_tokens"] == 512.0
+    assert h2d["throughput_mb_s"] == 40.0
+    d2h = output["server_d2h"]["LMCacheServer/d2h"]
+    assert d2h["avg_ms"] == 60.0
+    assert d2h["avg_tokens"] == 256.0

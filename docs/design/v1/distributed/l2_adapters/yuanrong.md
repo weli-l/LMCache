@@ -205,14 +205,25 @@ in the server transfer:
 | `LMCacheMP %s RPC took %.3f ms, request_id=%s` | once per engine store or retrieve RPC round trip (`store` / `retrieve`) |
 | `LMCacheMP retrieve finished in %.3f ms, request_id=%s` | once per retrieve, from submit until the worker observes completion |
 | `Retrieved %d tokens in %.3f seconds (l1_read %.3f ms, h2d %.3f ms, other %.3f ms), bytes=%d` | once per server retrieve; `l1_read` is the storage read, `h2d` the H2D enqueue time, `other` the remainder |
+| `LMCacheServer H2D transfer took %.3f ms (bytes=%d, tokens=%d), request_id=%s` | once per successful server retrieve; summed device-stream time of its H2D transfer calls |
+| `LMCacheServer D2H transfer took %.3f ms (bytes=%d, tokens=%d), request_id=%s` | once per successful server store; summed device-stream time of its D2H transfer calls |
 | `Prefetch request completed (L1+L2): %d/%d retained keys (%d L1, %d L2) in %.1f ms (external_request_id=%s, prefetch_request_id=%d)` | once per server prefetch |
 
 The server retrieve `h2d` time is the time to enqueue the asynchronous
 device copies; actual device completion shows up in the engine-side
-retrieve wait.  All these lines are INFO and add only timestamp reads
-around existing calls.  The tool prints them as the lookup, engine RPC /
-retrieve wait, server retrieve and server prefetch tables (JSON keys
-`lookup`, `connector`, `server_retrieve`, `server_prefetch`).
+retrieve wait.  The `LMCacheServer H2D/D2H transfer` lines measure the
+device-stream time instead: a pair of `torch_dev.Event(enable_timing=True)`
+events is recorded on the worker stream around every
+`transfer_object_group` and `transfer_unfull_chunk` call, and the pairs are
+summed on a stream-ordered callback after the copies complete.  This
+excludes L1 reads, producer-event waits and Python gaps between transfer
+calls; on CUDA it adds no stream synchronization to the request path.
+The timing events are only created when INFO logging is enabled.  The
+call-time lines are INFO and add only timestamp reads around existing
+calls.  The tool prints them as the lookup, engine RPC / retrieve wait,
+server retrieve, server H2D, server D2H and server prefetch tables (JSON
+keys `lookup`, `connector`, `server_retrieve`, `server_h2d`, `server_d2h`,
+`server_prefetch`).
 
 ## Error model
 

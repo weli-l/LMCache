@@ -127,11 +127,18 @@ Multiprocess engine and server latency lines are parsed as well:
   h2d N ms, other N ms), bytes=...``.  ``h2d`` is the time to enqueue the
   asynchronous device copies; device completion is visible in the engine
   retrieve wait.
+- Server H2D/D2H device transfer: ``LMCacheServer H2D transfer took N ms
+  (bytes=..., tokens=...), request_id=...`` and ``LMCacheServer D2H
+  transfer took N ms (bytes=..., tokens=...), request_id=...``.  These
+  sum stream timing-event pairs recorded around each ``transfer_object_group``
+  and ``transfer_unfull_chunk`` call of the operation, so they measure
+  device-stream copy time without L1 reads, producer waits or Python gaps.
 - Server prefetch: ``Prefetch request completed (L1+L2): ... in N ms``.
 
 The tool prints these as separate lookup, engine RPC / retrieve wait,
-server retrieve and server prefetch tables (JSON keys ``lookup``,
-``connector``, ``server_retrieve`` and ``server_prefetch``).
+server retrieve, server H2D, server D2H and server prefetch tables (JSON
+keys ``lookup``, ``connector``, ``server_retrieve``, ``server_h2d``,
+``server_d2h`` and ``server_prefetch``).
 
 .. note::
 
