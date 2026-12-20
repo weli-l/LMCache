@@ -2,7 +2,8 @@
 """Summarize yuanrong KV transfer timing lines from service logs.
 
 The yuanrong L2 adapter logs the time of each yuanrong SDK call and of each
-adapter task, split into queue, data-system and LMCache time.  The
+adapter task, split into queue, data-system and LMCache time, with copy wait
+and memmove times for load and store tasks.  The
 AscendStoreConnector backends of vLLM-Ascend log the same ``<Backend> <op>
 took ...`` lines, so the same tool reads the logs of both stacks and its SDK
 call groups can be compared directly.  The tool also reads the multiprocess
@@ -40,7 +41,10 @@ TASK_TIMING_PATTERN = re.compile(
     r"\(queue\s+(?P<queue_ms>\d+(?:\.\d+)?)\s+ms,\s+"
     r"data_system\s+(?P<data_system_ms>\d+(?:\.\d+)?)\s+ms,\s+"
     r"lmcache\s+(?P<lmcache_ms>\d+(?:\.\d+)?)\s+ms"
-    r"(?:,\s+copy\s+(?P<copy_ms>\d+(?:\.\d+)?)\s+ms)?\),\s+"
+    r"(?:,\s+copy\s+(?P<copy_ms>\d+(?:\.\d+)?)\s+ms)?"
+    r"(?:,\s+copy_wait\s+(?P<copy_wait_ms>\d+(?:\.\d+)?)\s+ms)?"
+    r"(?:,\s+copy_memmove\s+(?P<copy_memmove_ms>\d+(?:\.\d+)?)\s+ms)?\)"
+    r",\s+"
     r"keys=(?P<keys>\d+)"
     r"(?:,\s+bytes=(?P<bytes>\d+))?"
 )
@@ -148,6 +152,8 @@ _TASK_COLUMNS = (
     "avg_data_system_ms",
     "avg_lmcache_ms",
     "avg_copy_ms",
+    "avg_copy_wait_ms",
+    "avg_copy_memmove_ms",
     "total_mb",
     "throughput_mb_s",
 )
@@ -393,6 +399,10 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
             }
             if task_match.group("copy_ms") is not None:
                 record["copy_ms"] = float(task_match.group("copy_ms"))
+            if task_match.group("copy_wait_ms") is not None:
+                record["copy_wait_ms"] = float(task_match.group("copy_wait_ms"))
+            if task_match.group("copy_memmove_ms") is not None:
+                record["copy_memmove_ms"] = float(task_match.group("copy_memmove_ms"))
             if task_match.group("bytes") is not None:
                 record["bytes"] = int(task_match.group("bytes"))
             records[group_key("YuanrongL2Adapter", task_match.group("op"))].append(
@@ -464,7 +474,15 @@ def summarize_tasks(
 ) -> dict[str, int | float]:
     """Summarize adapter task records, adding the average of each time part."""
     return summarize_parts(
-        records, ("queue_ms", "data_system_ms", "lmcache_ms", "copy_ms")
+        records,
+        (
+            "queue_ms",
+            "data_system_ms",
+            "lmcache_ms",
+            "copy_ms",
+            "copy_wait_ms",
+            "copy_memmove_ms",
+        ),
     )
 
 

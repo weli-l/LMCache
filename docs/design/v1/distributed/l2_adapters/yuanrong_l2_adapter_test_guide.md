@@ -123,7 +123,7 @@ pytest -q -rs tests/v1/distributed/test_yuanrong_l2_adapter.py \
 
 **期望结果**：
 
-- 最后一行是 `81 passed, 1 skipped`。
+- 最后一行是 `101 passed, 1 skipped`。
 - 被跳过的那个测试带有说明：`set LMCACHE_YUANRONG_WORKER_ADDR=host:port to run against a live worker`。这是集成测试，场景 2 会跑到它。
 - 输出里有几条 `ERROR ... YuanrongL2Adapter ... failed` 日志。这是测试故意制造的失败场景，属于正常现象。
 
@@ -144,7 +144,7 @@ LMCACHE_YUANRONG_WORKER_ADDR=<本机IP>:31501 \
 
 **期望结果**：
 
-- 最后一行是 `82 passed`，没有 failed。场景 1 里跳过的那个测试在这里通过。
+- 最后一行是 `102 passed`，没有 failed。场景 1 里跳过的那个测试在这里通过。
 - 如果集成测试失败，看报错里的 `code: [...]`，对照"常见问题"排查。
 
 ---
@@ -421,8 +421,8 @@ python -m lmcache.tools.yuanrong_latency_stats /tmp/server.log /tmp/vllm.log
 Yuanrong exists took 0.412 ms, keys=8
 Yuanrong load_kvc took 12.345 ms, bytes=67108864
 Yuanrong store_kvc took 13.000 ms, bytes=67108864
-YuanrongL2Adapter store task 3 took 14.100 ms (queue 0.100 ms, data_system 13.000 ms, lmcache 1.000 ms, copy 0.500 ms), keys=1, bytes=67108864
-YuanrongL2Adapter load task 4 took 15.200 ms (queue 0.200 ms, data_system 12.000 ms, lmcache 3.000 ms, copy 2.000 ms), keys=1, bytes=67108864
+YuanrongL2Adapter store task 3 took 14.100 ms (queue 0.100 ms, data_system 13.000 ms, lmcache 1.000 ms, copy 0.500 ms, copy_wait 0.100 ms, copy_memmove 0.400 ms), keys=1, bytes=67108864
+YuanrongL2Adapter load task 4 took 15.200 ms (queue 0.200 ms, data_system 12.000 ms, lmcache 3.000 ms, copy 2.000 ms, copy_wait 0.200 ms, copy_memmove 1.800 ms), keys=1, bytes=67108864
 Retrieved 512 tokens in 0.125 seconds (l1_read 25.000 ms, h2d 75.000 ms, other 25.000 ms), bytes=2000000
 Stored 256 of 256 requested tokens in 0.100 seconds (l1_reserve 10.000 ms, d2h 60.000 ms, other 30.000 ms), bytes=1000000
 LMCacheServer H2D transfer took 80.000 ms (bytes=2000000, tokens=512), request_id=...
@@ -442,7 +442,7 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
 
 - 工具输出多张表（`--json` 时对应键名见括号）：
   - SDK 调用时延（`sdk`）：`Yuanrong/exists`、`Yuanrong/load_kvc`、`Yuanrong/store_kvc`，也会列出 Mooncake、Memcache 后端的行；
-  - adapter 任务时延（`tasks`）：带 `avg_queue_ms`、`avg_data_system_ms`、`avg_lmcache_ms`、`avg_copy_ms` 列（`copy` 只有 load/store 任务有，其他任务按 0 统计）；
+  - adapter 任务时延（`tasks`）：带 `avg_queue_ms`、`avg_data_system_ms`、`avg_lmcache_ms`、`avg_copy_ms`、`avg_copy_wait_ms`、`avg_copy_memmove_ms` 列（`copy`、`copy_wait`、`copy_memmove` 只有 load/store 任务有，其他任务按 0 统计）；
   - engine lookup（`lookup`）：带 `avg_hit_tokens`、`avg_lookup_rpc_ms`、`avg_status_rpc_ms`、`avg_status_calls`；
   - engine RPC 与 retrieve 等待（`connector`）：`LMCacheMP/store_rpc`、`LMCacheMP/retrieve_rpc`、`LMCacheMP/retrieve`；
   - server retrieve（`server_retrieve`）：带 `avg_l1_read_ms`、`avg_h2d_ms`、`avg_other_ms`、`avg_tokens`；
@@ -457,7 +457,10 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
     - `queue`：提交后等线程池里的线程开始执行的时间；
     - `data_system`：任务里所有 SDK 调用的耗时之和；
     - `lmcache`：adapter 自己的开销（key 编码、分批、在 L1 对象和 SDK 缓冲区之间拷贝、加锁记账、通知等），等于总耗时减去前两项。
-    - load 和 store 任务额外有 `copy`：`lmcache` 里每个 SDK 批次用并行 `ctypes.memmove` 拷贝的实际耗时（load 是从 SDK 只读缓冲区拷贝到 L1 对象，store 是从 L1 对象拷贝到 SDK 的可写缓冲区），是 `lmcache` 的子集。并行线程数由 `copy_workers` 配置（默认 4）；批次内会把拷贝切成多个任务同时执行。
+    - load 和 store 任务额外有 `copy`：`lmcache` 里每个 SDK 批次用并行 `ctypes.memmove` 拷贝的实际墙钟耗时（load 是从 SDK 只读缓冲区拷贝到 L1 对象，store 是从 L1 对象拷贝到 SDK 的可写缓冲区），是 `lmcache` 的子集。
+    - `copy_wait`：该任务所有拷贝子任务的等待时间之和，包括 store 任务等待 `store_copy_concurrency` 拷贝槽的时间。
+    - `copy_memmove`：该任务所有拷贝子任务实际执行 `memmove` 的时间之和。同一批次的子任务并行执行，所以 `copy_wait + copy_memmove` 可以大于墙钟 `copy`。`copy_wait` 接近 `copy` 说明主要在排队（线程池忙或 store 并发受限），`copy_memmove` 接近 `copy` 说明主要是内存拷贝本身。
+    - load 和 store 使用独立的拷贝线程池：`load_copy_workers`、`store_copy_workers` 分别配置线程数，未配置时都沿用 `copy_workers`（默认 4）；`store_copy_concurrency`（默认 1）限制同时拷贝的 store 任务数，load 拷贝不受该限制。
   - `LMCacheMP lookup took ...`：一次调度器 lookup 从提交到最终结果（全部 server 返回、超时或 close）的耗时；`lookup_rpc` 是所有 LOOKUP 往返之和，`status_rpc` 是所有 QUERY_PREFETCH_STATUS 往返之和，`in N calls` 是状态查询次数。
   - `LMCacheMP store/retrieve RPC took ...`：engine 侧看到的 store / retrieve RPC 往返时间。
   - `LMCacheMP retrieve finished in ...`：一次 retrieve 从提交到 worker 在 `get_finished` / `get_finished_with_lazy_offload` 里观察到完成的总等待时间。
@@ -467,7 +470,7 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
   - `LMCacheServer H2D/D2H transfer took ...`：server 在设备 stream 上围绕每个 `transfer_object_group` / `transfer_unfull_chunk` 调用记录一对计时 event，等 stream 执行完后在回调里把同一操作的各对 event 耗时相加，得到纯设备 stream 上的 H2D/D2H 拷贝时间；不含 L1 读、producer event 等待和 Python 调用间隙。只在 INFO 日志开启时记录计时 event。
 - 判断方法：
   - `data_system` 占比大：时延在 yuanrong worker 或跨节点取数，需要查 worker 和网络；
-  - `lmcache` 占比大：时延在 adapter 内部，先看 load/store 任务的 `copy`：`copy` 接近 `lmcache` 时主要是 L1 与 SDK 缓冲区之间的内存拷贝，否则看 key 编码、分批、锁和通知；
+  - `lmcache` 占比大：时延在 adapter 内部，先看 load/store 任务的 `copy`：`copy` 接近 `lmcache` 时主要是 L1 与 SDK 缓冲区之间的内存拷贝，否则看 key 编码、分批、锁和通知；再看 `copy_wait` 和 `copy_memmove`：`copy_wait` 大说明拷贝任务在排队（store 并发受限或线程池竞争），`copy_memmove` 大说明是实际内存拷贝耗时；
   - `queue` 占比大：线程池线程不够用，或者某个 SDK 调用持有 GIL 时其他线程在等；
   - engine 侧 `retrieve finished` 远大于 `retrieve RPC`：时间在 server 处理或设备等待上，再对照 server retrieve 行的 `l1_read`、`h2d` 和 `other`；
   - prefetch 分段里 `lookup` 大：看 adapter lookup 任务的 `data_system`/`queue` 和 `Yuanrong exists`；`load` 大：看 adapter load 任务的 `data_system`/`copy` 和 `Yuanrong load_kvc`；`wait` 大：prefetch 并发准入排队；`plan`/`finish` 大：L1 预留或收尾逻辑；
@@ -499,8 +502,8 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
 
 | 场景 | 通过标准 | 实际结果 |
 |---|---|---|
-| 1 | `81 passed, 1 skipped` | |
-| 2 | `82 passed` | |
+| 1 | `101 passed, 1 skipped` | |
+| 2 | `102 passed` | |
 | 3 | 写入、查找、读回都是 `8/8`，数据校验通过 | |
 | 4 | B 节点查找 `found=8/8`，读回 `loaded=8/8` | |
 | 5 | `/status` 里 `is_healthy` 为 `true` | |

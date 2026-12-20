@@ -12,6 +12,7 @@ only when ``LMCACHE_YUANRONG_WORKER_ADDR`` names a reachable worker.
 # Standard
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from typing import cast
 import argparse
 import enum
 import json
@@ -21,6 +22,7 @@ import re
 import select
 import sys
 import threading
+import time
 import types
 
 # Third Party
@@ -29,7 +31,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.internal_api import L2AdapterListener
+from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.l2_adapters import (
     L2AdapterInterface,
     create_l2_adapter,
@@ -41,6 +43,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 )
 from lmcache.v1.distributed.l2_adapters.yuanrong_client import (
     YuanrongKVClient,
+    YuanrongKVClientInterface,
     YuanrongWriteBuffer,
     object_key_to_yuanrong_key,
 )
@@ -833,9 +836,10 @@ class TestLatencyStats:
 
         assert "Yuanrong store_kvc took 2.000 ms, bytes=64" in adapter_logs
         assert (
-            "YuanrongL2Adapter store task 0 took 8.000 ms "
-            "(queue 1.000 ms, data_system 2.000 ms, lmcache 5.000 ms, "
-            "copy 1.000 ms), keys=1, bytes=64"
+            "YuanrongL2Adapter store task 0 took 13.000 ms "
+            "(queue 1.000 ms, data_system 2.000 ms, lmcache 10.000 ms, "
+            "copy 6.000 ms, copy_wait 2.000 ms, copy_memmove 1.000 ms), "
+            "keys=1, bytes=64"
         ) in adapter_logs
         assert "Yuanrong exists took 1.000 ms, keys=1" in adapter_logs
         assert (
@@ -844,10 +848,40 @@ class TestLatencyStats:
         ) in adapter_logs
         assert "Yuanrong load_kvc took 1.000 ms, bytes=64" in adapter_logs
         assert (
-            "YuanrongL2Adapter load task 2 took 6.000 ms "
-            "(queue 1.000 ms, data_system 1.000 ms, lmcache 4.000 ms, "
-            "copy 1.000 ms), keys=1, bytes=64"
+            "YuanrongL2Adapter load task 2 took 9.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 7.000 ms, "
+            "copy 4.000 ms, copy_wait 1.000 ms, copy_memmove 1.000 ms), "
+            "keys=1, bytes=64"
         ) in adapter_logs
+
+    def test_copy_wait_and_memmove_are_split(
+        self,
+        adapter: YuanrongL2Adapter,
+        adapter_logs: list[str],
+    ) -> None:
+        keys = [create_object_key(1)]
+        store(adapter, keys, [create_memory_obj()])
+        load(adapter, keys, [create_memory_obj(fill_value=0.0)])
+
+        pattern = re.compile(
+            r"copy (?P<copy>\d+\.\d+) ms, "
+            r"copy_wait (?P<wait>\d+\.\d+) ms, "
+            r"copy_memmove (?P<move>\d+\.\d+) ms"
+        )
+        lines = [
+            line
+            for line in adapter_logs
+            if line.startswith(
+                ("YuanrongL2Adapter store task", "YuanrongL2Adapter load task")
+            )
+        ]
+        assert len(lines) == 2
+        for line in lines:
+            match = pattern.search(line)
+            assert match is not None
+            assert float(match.group("copy")) >= 0.0
+            assert float(match.group("wait")) >= 0.0
+            assert float(match.group("move")) >= 0.0
 
     def test_a_batch_copy_is_logged_as_one_phase(
         self,
@@ -860,10 +894,100 @@ class TestLatencyStats:
         load(adapter, keys, [create_memory_obj(fill_value=0.0) for _ in keys])
 
         assert (
-            "YuanrongL2Adapter load task 1 took 6.000 ms "
-            "(queue 1.000 ms, data_system 1.000 ms, lmcache 4.000 ms, "
-            "copy 1.000 ms), keys=2, bytes=128"
+            "YuanrongL2Adapter load task 1 took 9.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 7.000 ms, "
+            "copy 4.000 ms, copy_wait 1.000 ms, copy_memmove 1.000 ms), "
+            "keys=2, bytes=128"
         ) in adapter_logs
+
+    def test_store_copy_is_serialized_and_load_copy_is_isolated(
+        self,
+        fake_client: _FakeKVClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = YuanrongL2AdapterConfig.from_dict(
+            {
+                "type": "yuanrong",
+                "worker_addr": _TEST_WORKER_ADDR,
+                "num_workers": 4,
+                "load_copy_workers": 1,
+                "store_copy_workers": 1,
+                "store_copy_concurrency": 1,
+            }
+        )
+        adapter = YuanrongL2Adapter(
+            cfg, kv_client=cast(YuanrongKVClientInterface, fake_client)
+        )
+        original_copy_segments = yuanrong_l2_adapter._copy_segments
+        store_started = threading.Event()
+        release_store = threading.Event()
+        load_done = threading.Event()
+        active_store_copies = 0
+        max_active_store_copies = 0
+        store_copy_calls = 0
+        state_lock = threading.Lock()
+
+        def controlled_copy(segments: Sequence[tuple[int, int, int]]) -> None:
+            nonlocal active_store_copies, max_active_store_copies, store_copy_calls
+            name = threading.current_thread().name
+            if "store-copy" in name:
+                with state_lock:
+                    store_copy_calls += 1
+                    active_store_copies += 1
+                    max_active_store_copies = max(
+                        max_active_store_copies, active_store_copies
+                    )
+                try:
+                    store_started.set()
+                    release_store.wait(5.0)
+                    original_copy_segments(segments)
+                finally:
+                    with state_lock:
+                        active_store_copies -= 1
+            elif "load-copy" in name:
+                try:
+                    original_copy_segments(segments)
+                finally:
+                    load_done.set()
+            else:
+                original_copy_segments(segments)
+
+        try:
+            loaded_key = create_object_key(10)
+            store(adapter, [loaded_key], [create_memory_obj(fill_value=1.0)])
+            monkeypatch.setattr(yuanrong_l2_adapter, "_copy_segments", controlled_copy)
+
+            store_keys_1 = [create_object_key(1)]
+            store_keys_2 = [create_object_key(2)]
+            task_1 = adapter.submit_store_task(store_keys_1, [create_memory_obj()])
+            assert store_started.wait(5.0)
+            task_2 = adapter.submit_store_task(store_keys_2, [create_memory_obj()])
+            time.sleep(0.1)
+            assert task_1 not in adapter.pop_completed_store_tasks()
+            assert task_2 not in adapter.pop_completed_store_tasks()
+            with state_lock:
+                assert store_copy_calls == 1
+
+            dst = create_memory_obj(fill_value=0.0)
+            bm = load(adapter, [loaded_key], [dst], timeout=5.0)
+            assert bm is not None and bm.test(0) is True
+            assert load_done.is_set()
+
+            release_store.set()
+            completed: dict[int, L2StoreResult] = {}
+            deadline = time.monotonic() + 5.0
+            while {task_1, task_2} - completed.keys():
+                assert time.monotonic() < deadline
+                completed.update(adapter.pop_completed_store_tasks())
+                time.sleep(0.01)
+            assert completed[task_1].is_successful()
+            assert completed[task_2].is_successful()
+            with state_lock:
+                assert max_active_store_copies == 1
+                assert store_copy_calls == 2
+        finally:
+            release_store.set()
+            adapter.close()
 
     def test_a_task_split_across_calls_logs_each_call(
         self,
@@ -886,9 +1010,9 @@ class TestLatencyStats:
             "Yuanrong store_kvc took 2.000 ms, bytes=64",
         ]
         assert (
-            "YuanrongL2Adapter store task 0 took 14.000 ms "
-            "(queue 1.000 ms, data_system 4.000 ms, lmcache 9.000 ms, "
-            "copy 2.000 ms), "
+            "YuanrongL2Adapter store task 0 took 24.000 ms "
+            "(queue 1.000 ms, data_system 4.000 ms, lmcache 19.000 ms, "
+            "copy 12.000 ms, copy_wait 4.000 ms, copy_memmove 2.000 ms), "
             f"keys={_MAX_KEYS_PER_CALL + 1}, bytes=64064"
         ) in adapter_logs
 
@@ -1106,6 +1230,9 @@ class TestConfig:
         assert cfg.request_timeout_ms == 0
         assert cfg.num_workers == 4
         assert cfg.copy_workers == 4
+        assert cfg.load_copy_workers == 4
+        assert cfg.store_copy_workers == 4
+        assert cfg.store_copy_concurrency == 1
         assert cfg.max_capacity_gb == 0.0
 
     def test_from_dict_parses_all_fields(self) -> None:
@@ -1117,6 +1244,9 @@ class TestConfig:
                 "request_timeout_ms": 1000,
                 "num_workers": 8,
                 "copy_workers": 6,
+                "load_copy_workers": 3,
+                "store_copy_workers": 2,
+                "store_copy_concurrency": 2,
                 "max_capacity_gb": 2.5,
             }
         )
@@ -1125,7 +1255,17 @@ class TestConfig:
         assert cfg.request_timeout_ms == 1000
         assert cfg.num_workers == 8
         assert cfg.copy_workers == 6
+        assert cfg.load_copy_workers == 3
+        assert cfg.store_copy_workers == 2
+        assert cfg.store_copy_concurrency == 2
         assert cfg.max_capacity_gb == 2.5
+
+    def test_from_dict_uses_copy_workers_for_both_pools(self) -> None:
+        cfg = YuanrongL2AdapterConfig.from_dict({"type": "yuanrong", "copy_workers": 6})
+        assert cfg.copy_workers == 6
+        assert cfg.load_copy_workers == 6
+        assert cfg.store_copy_workers == 6
+        assert cfg.store_copy_concurrency == 1
 
     @pytest.mark.parametrize(
         ("field", "value"),
@@ -1144,6 +1284,12 @@ class TestConfig:
             ("num_workers", 2.0),
             ("copy_workers", 0),
             ("copy_workers", 2.0),
+            ("load_copy_workers", 0),
+            ("load_copy_workers", 2.0),
+            ("store_copy_workers", 0),
+            ("store_copy_workers", 2.0),
+            ("store_copy_concurrency", 0),
+            ("store_copy_concurrency", 2.0),
             ("max_capacity_gb", -1),
             ("max_capacity_gb", "1"),
         ],
@@ -1159,6 +1305,9 @@ class TestConfig:
             "request_timeout_ms",
             "num_workers",
             "copy_workers",
+            "load_copy_workers",
+            "store_copy_workers",
+            "store_copy_concurrency",
             "max_capacity_gb",
         ):
             assert field in YuanrongL2AdapterConfig.help()

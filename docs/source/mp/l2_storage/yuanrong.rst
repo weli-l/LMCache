@@ -59,10 +59,17 @@ variables.
   ``0`` makes the SDK use ``connect_timeout_ms``.
 - ``num_workers`` (int, default ``4``): Number of worker threads that run
   SDK calls.
-- ``copy_workers`` (int, default ``4``): Number of threads that copy
-  between L1 buffers and yuanrong buffers during loads and stores.  Each
-  SDK batch is split into parallel chunks, so raising this can shorten
-  the copy phase on servers with spare CPU and memory bandwidth.
+- ``copy_workers`` (int, default ``4``): Default number of threads of the
+  load and store copy pools.  Each SDK batch is split into parallel
+  chunks, so raising this can shorten the copy phase on servers with
+  spare CPU and memory bandwidth.
+- ``load_copy_workers`` (int, default ``copy_workers``): Number of threads
+  that copy loaded data from yuanrong buffers into L1 objects.
+- ``store_copy_workers`` (int, default ``copy_workers``): Number of threads
+  that copy stored data from L1 objects into yuanrong write buffers.
+- ``store_copy_concurrency`` (int, default ``1``): Maximum number of store
+  tasks that copy into yuanrong write buffers at once.  Other store tasks
+  wait for a slot, while load copies are not restricted by this limit.
 - ``max_capacity_gb`` (float, default ``0.0``): Aggregate capacity used by
   ``get_usage()``.  A value of ``0`` disables usage-based eviction.
 - ``shared`` (bool, default ``false``): Set ``true`` when several
@@ -92,14 +99,15 @@ when vLLM starts the LMCache server itself.
   example because the worker evicted it after the lookup. An object whose
   byte size differs from the L1 buffer is not copied; the adapter logs the
   size mismatch and reports a miss.
-- Loaded buffers are copied into L1 in parallel chunks by ``copy_workers``
-  threads using GIL-releasing ``ctypes.memmove`` calls.  Only one SDK read
-  batch (at most 32 MiB, or one larger object) is held per load task at a
-  time.
+- Loaded buffers are copied into L1 in parallel chunks by
+  ``load_copy_workers`` threads using GIL-releasing ``ctypes.memmove``
+  calls.  Only one SDK read batch (at most 32 MiB, or one larger object) is
+  held per load task at a time.
 - A store batch first creates writable yuanrong buffers with ``mcreate``,
-  copies the L1 objects into them in parallel with the same ``copy_workers``
-  threads, and then publishes the batch with ``mset_buffer``.  Only the
-  create and publish calls run inside the yuanrong SDK.
+  copies the L1 objects into them in parallel with the
+  ``store_copy_workers`` threads, and then publishes the batch with
+  ``mset_buffer``.  At most ``store_copy_concurrency`` store tasks copy at
+  once.  Only the create and publish calls run inside the yuanrong SDK.
 - ``GET /status`` lists the adapter under ``storage_manager.l2_adapters``
   with its ``worker_addr``, ``stored_object_count`` and
   ``failed_task_count``. The last counter never resets; a value that grows
@@ -111,15 +119,20 @@ when vLLM starts the LMCache server itself.
 Every yuanrong SDK call and every adapter task logs its duration at
 ``INFO``, for example ``Yuanrong store_kvc took 12.345 ms,
 bytes=67108864`` and ``YuanrongL2Adapter store task 3 took 13.000 ms
-(queue 0.100 ms, data_system 12.000 ms, lmcache 0.900 ms, copy 0.500 ms),
-keys=1, bytes=67108864``.  ``queue`` is the wait for a worker thread,
-``data_system`` the sum of the SDK calls of the task, and ``lmcache`` the
-rest of the task; the three add up to the total.  The ``store_kvc`` line
-is emitted once per store batch and reports the sum of its ``mcreate``
-and ``mset_buffer`` calls.  A load or store task line also has a ``copy``
-field, the wall-clock time of each SDK batch's parallel copy phase (from
-the SDK buffers into the L1 objects on a load, from the L1 objects into
-the SDK write buffers on a store).  Summarize the lines with:
+(queue 0.100 ms, data_system 12.000 ms, lmcache 0.900 ms, copy 0.500 ms,
+copy_wait 0.100 ms, copy_memmove 0.400 ms), keys=1, bytes=67108864``.
+``queue`` is the wait for a worker thread, ``data_system`` the sum of the
+SDK calls of the task, and ``lmcache`` the rest of the task; the three add
+up to the total.  The ``store_kvc`` line is emitted once per store batch
+and reports the sum of its ``mcreate`` and ``mset_buffer`` calls.  A load
+or store task line also has a ``copy`` field, the wall-clock time of each
+SDK batch's parallel copy phase (from the SDK buffers into the L1 objects
+on a load, from the L1 objects into the SDK write buffers on a store),
+plus ``copy_wait`` (sum of the copy jobs' wait times, including a store
+task's wait for a store copy slot) and ``copy_memmove`` (sum of their
+``memmove`` times).  Because the jobs of one batch run in parallel,
+``copy_wait + copy_memmove`` can exceed the wall-clock ``copy`` time.
+Summarize the lines with:
 
 .. code-block:: bash
 
@@ -173,7 +186,7 @@ server prefetch stage tables (JSON keys ``lookup``, ``connector``,
    call returns. The adapter keeps each call small (at most 1000 keys and
    32 MiB of payload), so a call to a healthy worker is as short as a
    metadata operation; the bulk payload copies of loads and stores run on
-   the copy workers, outside the GIL-held SDK calls. A call to an
+   the load and store copy workers, outside the GIL-held SDK calls. A call to an
    unreachable worker blocks for up to ``request_timeout_ms``. If the
    server logs show long stalls while a worker is down, lower
    ``request_timeout_ms`` (for example to ``1000``).

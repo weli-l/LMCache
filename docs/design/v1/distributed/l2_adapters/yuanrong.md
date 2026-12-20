@@ -54,9 +54,9 @@ imports cleanly without the SDK.
 
 | `L2AdapterInterface` method | yuanrong SDK call | Notes |
 |---|---|---|
-| `submit_store_task` | `mcreate(keys, sizes, NONE_L2_CACHE_EVICT, 0)`, then `mset_buffer(buffers)` | the L1 objects are copied into the writable `MutableData()` buffers in parallel chunks across `copy_workers` threads before the publish call; no intermediate copy |
+| `submit_store_task` | `mcreate(keys, sizes, NONE_L2_CACHE_EVICT, 0)`, then `mset_buffer(buffers)` | the L1 objects are copied into the writable `MutableData()` buffers in parallel chunks across `store_copy_workers` threads before the publish call; at most `store_copy_concurrency` store tasks copy at once; no intermediate copy |
 | `submit_lookup_and_lock_task` | `exist(keys)` | the lock is a local reference count |
-| `submit_load_task` | `get_read_only_buffers(keys)`, then `immutable_data()` on each buffer | copied into the L1 object after a size check, in parallel chunks across `copy_workers` threads |
+| `submit_load_task` | `get_read_only_buffers(keys)`, then `immutable_data()` on each buffer | copied into the L1 object after a size check, in parallel chunks across `load_copy_workers` threads |
 | `submit_unlock` | none | decrements the local reference count |
 | `delete` | `delete(keys)` | skips locally locked keys |
 
@@ -129,11 +129,15 @@ StoreController thread                yuanrong-l2 worker thread
 
 - A `ThreadPoolExecutor` with `num_workers` threads runs the blocking
   SDK calls, so the controller threads never wait for the worker.
-- A second `ThreadPoolExecutor` with `copy_workers` threads copies loaded
-  buffers into the L1 objects and stored objects into the SDK write
-  buffers. Each SDK batch is split into balanced `ctypes.memmove` jobs;
-  because `memmove` releases the GIL, chunks of one object and batches of
-  different load or store tasks copy in parallel.
+- Two copy `ThreadPoolExecutor`s copy between L1 objects and SDK buffers:
+  loads run on a pool of `load_copy_workers` threads and stores on a pool
+  of `store_copy_workers` threads (each defaults to `copy_workers`). Each
+  SDK batch is split into balanced `ctypes.memmove` jobs; because
+  `memmove` releases the GIL, chunks of one object and jobs of different
+  tasks in the same pool copy in parallel. A semaphore limits the number
+  of store tasks that copy at once to `store_copy_concurrency` (default
+  1), so background stores do not take CPU from foreground load copies;
+  load copies proceed independently of that limit.
 - `_lock` protects the task-id counter, the three result maps, the
   lock reference counts, the key-size table and the closed flag. SDK
   calls and listener callbacks never run under `_lock`.
@@ -168,17 +172,20 @@ waits for at most one call instead of the whole store.
 
 Load copies do not hold the GIL. After each SDK read batch, the adapter
 splits the batch's valid values into byte ranges of about
-`total_bytes / (2 * copy_workers)` (at least 1 MiB), packs them into
-jobs and waits for the copy workers to finish that batch before the next
-SDK call. This keeps only one SDK batch's buffers alive per load task
+`total_bytes / (2 * load_copy_workers)` (at least 1 MiB), packs them into
+jobs and waits for the load copy workers to finish that batch before the
+next SDK call. This keeps only one SDK batch's buffers alive per load task
 and bounds the copy phase to a single parallel step.
 
-Store copies use the same copy pool. For each store batch the adapter
-calls `mcreate` for writable buffers, copies the L1 objects into their
-`MutableData()` views with parallel `memmove` jobs, and then calls
-`mset_buffer` to publish the batch. Only the create and publish metadata
-calls hold the GIL; the bulk payload copy that the SDK's `mset` would do
-while holding the GIL runs on the copy workers instead.
+Store copies use the separate store copy pool. For each store batch the
+adapter calls `mcreate` for writable buffers, copies the L1 objects into
+their `MutableData()` views with parallel `memmove` jobs on the store copy
+workers, and then calls `mset_buffer` to publish the batch. The store copy
+semaphore lets at most `store_copy_concurrency` store tasks run that copy
+phase at once: a store task waits for a slot before submitting its jobs and
+holds the slot until the batch copy finishes. Only the create and publish
+metadata calls hold the GIL; the bulk payload copy that the SDK's `mset`
+would do while holding the GIL runs on the store copy workers instead.
 
 A call that waits for the worker is bounded by `request_timeout_ms`
 (9000 ms by default). Lower it when the server must stay responsive
@@ -194,7 +201,7 @@ transfer can be attributed to the yuanrong worker or to the adapter.
 | `Yuanrong exists took %.3f ms, keys=%d` | once per `exist` call of a lookup task |
 | `Yuanrong load_kvc took %.3f ms, bytes=%d` | once per `get` call of a load task |
 | `Yuanrong store_kvc took %.3f ms, bytes=%d` | once per store batch of a store task; the time is the sum of the `mcreate` and `mset_buffer` calls of that batch |
-| `YuanrongL2Adapter <op> task %d took %.3f ms (queue %.3f ms, data_system %.3f ms, lmcache %.3f ms[, copy %.3f ms]), keys=%d[, bytes=%d]` | once per task; `copy` is logged for load and store tasks |
+| `YuanrongL2Adapter <op> task %d took %.3f ms (queue %.3f ms, data_system %.3f ms, lmcache %.3f ms[, copy %.3f ms, copy_wait %.3f ms, copy_memmove %.3f ms]), keys=%d[, bytes=%d]` | once per task; `copy`, `copy_wait` and `copy_memmove` are logged for load and store tasks |
 
 The call lines match the lines that the AscendStoreConnector backends of
 vLLM-Ascend log, so the logs of both stacks can be summarized by the same
@@ -217,6 +224,12 @@ total:
   the L1 objects; on a store from the L1 objects into the SDK write
   buffers).  It is a subset of `lmcache`; the rest of `lmcache` is key
   encoding, batch splitting, lock bookkeeping and listener notifications.
+  `copy_wait` is the sum of the wait times of the batch's copy jobs,
+  including a store task's wait for a store copy slot; `copy_memmove` is
+  the sum of their `memmove` times.  Jobs of one batch run in parallel, so
+  `copy_wait + copy_memmove` can exceed the wall-clock `copy` time.
+  `copy_wait` near `copy` points to copy queueing or the store copy limit,
+  while `copy_memmove` near `copy` points to actual copy work.
 
 `python -m lmcache.tools.yuanrong_latency_stats <log files or ->` parses
 both kinds of lines and prints per-operation count, average, percentiles
@@ -331,7 +344,10 @@ object when two instances with different layouts share a pool.
 | `connect_timeout_ms` | `9000` | Connection timeout passed to `KVClient`. Also the request timeout when `request_timeout_ms` is `0`. |
 | `request_timeout_ms` | `0` | Timeout of one SDK call. `0` makes the SDK use `connect_timeout_ms`. |
 | `num_workers` | `4` | Threads that run SDK calls. |
-| `copy_workers` | `4` | Threads that copy between L1 objects and SDK buffers. |
+| `copy_workers` | `4` | Default thread count of both copy pools. |
+| `load_copy_workers` | `copy_workers` | Threads that copy loaded objects into L1 objects. |
+| `store_copy_workers` | `copy_workers` | Threads that copy stored objects into SDK write buffers. |
+| `store_copy_concurrency` | `1` | Maximum number of store tasks that copy at once. |
 | `max_capacity_gb` | `0` | Capacity for `get_usage()`; `0` disables usage-based eviction. |
 | `shared` | `false` | Set `true` when several instances use the same pool, so the coordinator reports the pool as shared. |
 | `eviction` | unset | Common L2 eviction block; see `overall.md`. |

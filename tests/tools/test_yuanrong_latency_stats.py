@@ -165,7 +165,36 @@ def test_task_summary_averages_queue_data_system_and_lmcache():
         "avg_data_system_ms": 4.0,
         "avg_lmcache_ms": 1.0,
         "avg_copy_ms": 0.5,
+        "avg_copy_wait_ms": 0.0,
+        "avg_copy_memmove_ms": 0.0,
     }
+
+
+def test_parse_and_summarize_copy_wait_and_memmove():
+    records = parse_lines(
+        [
+            "YuanrongL2Adapter load task 5 took 9.000 ms "
+            "(queue 0.500 ms, data_system 2.000 ms, lmcache 6.500 ms, "
+            "copy 4.000 ms, copy_wait 1.000 ms, copy_memmove 3.000 ms), "
+            "keys=2, bytes=128",
+            "YuanrongL2Adapter store task 6 took 8.000 ms "
+            "(queue 0.500 ms, data_system 2.000 ms, lmcache 5.500 ms, "
+            "copy 3.000 ms, copy_wait 2.000 ms, copy_memmove 1.000 ms), "
+            "keys=1, bytes=64",
+        ]
+    )
+
+    assert records["YuanrongL2Adapter/load"][0]["copy_ms"] == 4.0
+    assert records["YuanrongL2Adapter/load"][0]["copy_wait_ms"] == 1.0
+    assert records["YuanrongL2Adapter/load"][0]["copy_memmove_ms"] == 3.0
+    assert records["YuanrongL2Adapter/store"][0]["copy_ms"] == 3.0
+    assert records["YuanrongL2Adapter/store"][0]["copy_wait_ms"] == 2.0
+    assert records["YuanrongL2Adapter/store"][0]["copy_memmove_ms"] == 1.0
+
+    summary = summarize_tasks(records["YuanrongL2Adapter/load"])
+    assert summary["avg_copy_ms"] == 4.0
+    assert summary["avg_copy_wait_ms"] == 1.0
+    assert summary["avg_copy_memmove_ms"] == 3.0
 
 
 def test_empty_and_zero_duration_summary():

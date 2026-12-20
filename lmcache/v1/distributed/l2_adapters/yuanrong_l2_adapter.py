@@ -4,8 +4,8 @@
 The adapter keeps KV cache objects in the host memory of a local
 yuanrong-datasystem worker through :class:`YuanrongKVClient`.  Blocking SDK
 calls run on a bounded thread pool, so the L2 controller threads never wait
-for the worker.  Bulk copies between L1 objects and SDK buffers run on a
-separate copy pool with GIL-releasing ``ctypes.memmove``.
+for the worker.  Bulk copies between L1 objects and SDK buffers run on
+separate load and store copy pools with GIL-releasing ``ctypes.memmove``.
 """
 
 # Future
@@ -226,8 +226,30 @@ def _copy_segments(segments: Sequence[tuple[int, int, int]]) -> None:
         ctypes.memmove(dst_ptr, src_ptr, nbytes)
 
 
+def _run_copy_job(
+    segments: Sequence[tuple[int, int, int]],
+    submitted_at: float,
+) -> tuple[float, float]:
+    """Copy one job and report its wait and memmove times.
+
+    Args:
+        segments: ``(dst_ptr, src_ptr, nbytes)`` byte ranges to copy.
+        submitted_at: Value of ``time.perf_counter()`` when the job was
+            submitted to its copy pool.
+
+    Returns:
+        ``(wait_seconds, memmove_seconds)``: time from submission until a
+        copy worker starts the job, and time spent copying the job's
+        segments.
+    """
+    started_at = time.perf_counter()
+    _copy_segments(segments)
+    finished_at = time.perf_counter()
+    return started_at - submitted_at, finished_at - started_at
+
+
 class _TaskTimer:
-    """Measures one adapter task in four parts.
+    """Measures one adapter task and its copy phases.
 
     The total runs from the ``submit_*_task`` call until the result is
     recorded.  It splits into the time the task waited in the executor queue
@@ -237,6 +259,10 @@ class _TaskTimer:
     ``lmcache`` spent copying: on a load, from the SDK buffers into the L1
     objects; on a store, from the L1 objects into the SDK write buffers.  It
     is the wall-clock time of each SDK batch's parallel copy phase.
+    ``copy_wait`` is the summed waiting time of the copy jobs (including the
+    store copy slot wait), and ``copy_memmove`` is their summed memmove
+    time.  Jobs of one batch run in parallel, so these sums can exceed the
+    wall-clock ``copy`` time.
     """
 
     def __init__(self, submitted_at: float) -> None:
@@ -250,6 +276,8 @@ class _TaskTimer:
         self._started_at = submitted_at
         self._data_system_seconds = 0.0
         self._copy_seconds = 0.0
+        self._copy_wait_seconds = 0.0
+        self._copy_memmove_seconds = 0.0
 
     def start(self) -> None:
         """Record the moment a worker thread starts the task."""
@@ -263,26 +291,46 @@ class _TaskTimer:
         """
         self._data_system_seconds += seconds
 
-    def add_copy(self, seconds: float) -> None:
-        """Add the duration of one batch's copy phase.
+    def add_copy(
+        self,
+        seconds: float,
+        wait_seconds: float,
+        memmove_seconds: float,
+    ) -> None:
+        """Add the timings of one batch's copy phase.
 
         Args:
             seconds: Elapsed wall-clock time of the copy phase.
+            wait_seconds: Summed wait time of the batch's copy jobs.
+            memmove_seconds: Summed memmove time of the batch's copy jobs.
         """
         self._copy_seconds += seconds
+        self._copy_wait_seconds += wait_seconds
+        self._copy_memmove_seconds += memmove_seconds
 
-    def summary(self) -> tuple[float, float, float, float, float]:
+    def summary(self) -> tuple[float, float, float, float, float, float, float]:
         """Return the times elapsed up to this call, in milliseconds.
 
         Returns:
-            ``(total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms)``.
+            ``(total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms,
+            copy_wait_ms, copy_memmove_ms)``.
         """
         total_ms = (time.perf_counter() - self._submitted_at) * 1000.0
         queue_ms = (self._started_at - self._submitted_at) * 1000.0
         data_system_ms = self._data_system_seconds * 1000.0
         lmcache_ms = max(0.0, total_ms - queue_ms - data_system_ms)
         copy_ms = self._copy_seconds * 1000.0
-        return total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms
+        copy_wait_ms = self._copy_wait_seconds * 1000.0
+        copy_memmove_ms = self._copy_memmove_seconds * 1000.0
+        return (
+            total_ms,
+            queue_ms,
+            data_system_ms,
+            lmcache_ms,
+            copy_ms,
+            copy_wait_ms,
+            copy_memmove_ms,
+        )
 
 
 class YuanrongL2AdapterConfig(L2AdapterConfigBase):
@@ -293,7 +341,13 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
     - ``connect_timeout_ms``: connection timeout of the SDK client.
     - ``request_timeout_ms``: timeout of one SDK call.
     - ``num_workers``: worker threads for blocking SDK calls.
-    - ``copy_workers``: threads that copy between L1 objects and SDK buffers.
+    - ``copy_workers``: default size of the load and store copy pools.
+    - ``load_copy_workers``: threads of the load copy pool; defaults to
+      ``copy_workers``.
+    - ``store_copy_workers``: threads of the store copy pool; defaults to
+      ``copy_workers``.
+    - ``store_copy_concurrency``: maximum number of store tasks copying
+      concurrently.
     - ``max_capacity_gb``: capacity used by inherited L2 usage accounting.
     """
 
@@ -304,6 +358,9 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
         request_timeout_ms: int = 0,
         num_workers: int = 4,
         copy_workers: int = 4,
+        load_copy_workers: int | None = None,
+        store_copy_workers: int | None = None,
+        store_copy_concurrency: int = 1,
         max_capacity_gb: float = 0.0,
     ) -> None:
         self.worker_addr = worker_addr
@@ -311,6 +368,13 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
         self.request_timeout_ms = request_timeout_ms
         self.num_workers = num_workers
         self.copy_workers = copy_workers
+        self.load_copy_workers = (
+            copy_workers if load_copy_workers is None else load_copy_workers
+        )
+        self.store_copy_workers = (
+            copy_workers if store_copy_workers is None else store_copy_workers
+        )
+        self.store_copy_concurrency = store_copy_concurrency
         self.max_capacity_gb = max_capacity_gb
 
     @classmethod
@@ -328,12 +392,16 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
         """
         worker_addr = d.get("worker_addr", "")
         _parse_worker_addr(worker_addr)
+        copy_workers = _integer_field(d, "copy_workers", 4, 1)
         cfg = cls(
             worker_addr=worker_addr,
             connect_timeout_ms=_integer_field(d, "connect_timeout_ms", 9000, 1),
             request_timeout_ms=_integer_field(d, "request_timeout_ms", 0, 0),
             num_workers=cls._validate_num_workers(d.get("num_workers", 4)),
-            copy_workers=_integer_field(d, "copy_workers", 4, 1),
+            copy_workers=copy_workers,
+            load_copy_workers=_integer_field(d, "load_copy_workers", copy_workers, 1),
+            store_copy_workers=_integer_field(d, "store_copy_workers", copy_workers, 1),
+            store_copy_concurrency=_integer_field(d, "store_copy_concurrency", 1, 1),
             max_capacity_gb=_non_negative_number_field(d, "max_capacity_gb", 0.0),
         )
         cfg.eviction_config = cls._parse_eviction_config(d)
@@ -352,8 +420,14 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
             "(default 0: use connect_timeout_ms)\n"
             "- num_workers (int): worker threads for blocking SDK calls "
             "(default 4)\n"
-            "- copy_workers (int): threads that copy between L1 objects and "
-            "SDK buffers (default 4)\n"
+            "- copy_workers (int): default threads of each copy pool "
+            "(default 4)\n"
+            "- load_copy_workers (int): threads that copy loaded objects into "
+            "L1 objects (default: copy_workers)\n"
+            "- store_copy_workers (int): threads that copy stored objects into "
+            "SDK write buffers (default: copy_workers)\n"
+            "- store_copy_concurrency (int): maximum store tasks copying at "
+            "once (default 1)\n"
             "- max_capacity_gb (float): capacity for get_usage (default 0 = disabled)\n"
             "- eviction (dict): optional, see L2AdapterConfigBase"
         )
@@ -412,10 +486,18 @@ class YuanrongL2Adapter(L2AdapterInterface):
             max_workers=config.num_workers,
             thread_name_prefix="yuanrong-l2",
         )
-        self._copy_workers = config.copy_workers
-        self._copy_executor = ThreadPoolExecutor(
-            max_workers=config.copy_workers,
-            thread_name_prefix="yuanrong-l2-copy",
+        self._load_copy_workers = config.load_copy_workers
+        self._store_copy_workers = config.store_copy_workers
+        self._load_copy_executor = ThreadPoolExecutor(
+            max_workers=config.load_copy_workers,
+            thread_name_prefix="yuanrong-l2-load-copy",
+        )
+        self._store_copy_executor = ThreadPoolExecutor(
+            max_workers=config.store_copy_workers,
+            thread_name_prefix="yuanrong-l2-store-copy",
+        )
+        self._store_copy_semaphore = threading.BoundedSemaphore(
+            config.store_copy_concurrency
         )
 
         logger.info(
@@ -571,9 +653,10 @@ class YuanrongL2Adapter(L2AdapterInterface):
             self._closed = True
         # A running task signals its event fd, so the fds stay open until it ends.
         self._executor.shutdown(wait=True, cancel_futures=True)
-        # Running load tasks have already waited for their copy jobs, so no
-        # copy job can still touch an L1 buffer.
-        self._copy_executor.shutdown(wait=True)
+        # Running load and store tasks have already waited for their copy
+        # jobs, so no copy job can still touch an L1 buffer.
+        self._load_copy_executor.shutdown(wait=True)
+        self._store_copy_executor.shutdown(wait=True)
         self._store_efd.close()
         self._lookup_efd.close()
         self._load_efd.close()
@@ -636,12 +719,21 @@ class YuanrongL2Adapter(L2AdapterInterface):
                         finally:
                             batch_sdk_seconds += time.perf_counter() - call_start
                         copy_start = time.perf_counter()
+                        copy_wait_seconds = 0.0
+                        copy_memmove_seconds = 0.0
                         try:
-                            self._copy_into_write_buffers(
+                            (
+                                copy_wait_seconds,
+                                copy_memmove_seconds,
+                            ) = self._copy_into_write_buffers(
                                 objects[start:end], write_buffers
                             )
                         finally:
-                            timer.add_copy(time.perf_counter() - copy_start)
+                            timer.add_copy(
+                                time.perf_counter() - copy_start,
+                                copy_wait_seconds,
+                                copy_memmove_seconds,
+                            )
                         call_start = time.perf_counter()
                         try:
                             self._kv_client.mset_buffers(write_buffers)
@@ -677,17 +769,28 @@ class YuanrongL2Adapter(L2AdapterInterface):
             if not success:
                 self._failed_task_count += 1
         self._notify_keys_stored(new_keys, new_sizes)
-        total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms = timer.summary()
+        (
+            total_ms,
+            queue_ms,
+            data_system_ms,
+            lmcache_ms,
+            copy_ms,
+            copy_wait_ms,
+            copy_memmove_ms,
+        ) = timer.summary()
         logger.info(
             "YuanrongL2Adapter store task %d took %.3f ms "
             "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms, "
-            "copy %.3f ms), keys=%d, bytes=%d",
+            "copy %.3f ms, copy_wait %.3f ms, copy_memmove %.3f ms), "
+            "keys=%d, bytes=%d",
             task_id,
             total_ms,
             queue_ms,
             data_system_ms,
             lmcache_ms,
             copy_ms,
+            copy_wait_ms,
+            copy_memmove_ms,
             len(keys),
             sum(sizes),
         )
@@ -772,7 +875,15 @@ class YuanrongL2Adapter(L2AdapterInterface):
             if failed:
                 self._failed_task_count += 1
         self._notify_keys_accessed(accessed)
-        total_ms, queue_ms, data_system_ms, lmcache_ms, _copy_ms = timer.summary()
+        (
+            total_ms,
+            queue_ms,
+            data_system_ms,
+            lmcache_ms,
+            _copy_ms,
+            _copy_wait_ms,
+            _copy_memmove_ms,
+        ) = timer.summary()
         logger.info(
             "YuanrongL2Adapter lookup task %d took %.3f ms "
             "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), keys=%d",
@@ -891,20 +1002,23 @@ class YuanrongL2Adapter(L2AdapterInterface):
 
                 if copies:
                     copy_start = time.perf_counter()
+                    copy_wait_seconds = 0.0
+                    copy_memmove_seconds = 0.0
                     try:
-                        jobs = _plan_copy_jobs(copies, self._copy_workers)
-                        if jobs:
-                            futures = [
-                                self._copy_executor.submit(_copy_segments, job)
-                                for job in jobs
-                            ]
-                            # Wait for every job before raising so no copy
-                            # still writes into the L1 buffers on failure.
-                            wait(futures)
-                            for future in futures:
-                                future.result()
+                        (
+                            copy_wait_seconds,
+                            copy_memmove_seconds,
+                        ) = self._run_copy_jobs(
+                            copies,
+                            self._load_copy_workers,
+                            self._load_copy_executor,
+                        )
                     finally:
-                        timer.add_copy(time.perf_counter() - copy_start)
+                        timer.add_copy(
+                            time.perf_counter() - copy_start,
+                            copy_wait_seconds,
+                            copy_memmove_seconds,
+                        )
                     for index in copied_indices:
                         bitmap.set(index)
         except Exception:
@@ -915,17 +1029,28 @@ class YuanrongL2Adapter(L2AdapterInterface):
             self._completed_load_tasks[task_id] = bitmap
             if failed:
                 self._failed_task_count += 1
-        total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms = timer.summary()
+        (
+            total_ms,
+            queue_ms,
+            data_system_ms,
+            lmcache_ms,
+            copy_ms,
+            copy_wait_ms,
+            copy_memmove_ms,
+        ) = timer.summary()
         logger.info(
             "YuanrongL2Adapter load task %d took %.3f ms "
             "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms, "
-            "copy %.3f ms), keys=%d, bytes=%d",
+            "copy %.3f ms, copy_wait %.3f ms, copy_memmove %.3f ms), "
+            "keys=%d, bytes=%d",
             task_id,
             total_ms,
             queue_ms,
             data_system_ms,
             lmcache_ms,
             copy_ms,
+            copy_wait_ms,
+            copy_memmove_ms,
             len(keys),
             sum(sizes),
         )
@@ -951,17 +1076,69 @@ class YuanrongL2Adapter(L2AdapterInterface):
                 deleted_keys.append(key)
                 deleted_sizes.append(self._key_sizes.pop(key, 0))
 
+    def _run_copy_jobs(
+        self,
+        copies: Sequence[tuple[int, int, int]],
+        workers: int,
+        executor: ThreadPoolExecutor,
+        gate: threading.Semaphore | None = None,
+    ) -> tuple[float, float]:
+        """Run one batch of copy jobs and wait for all of them.
+
+        Args:
+            copies: ``(dst_ptr, src_ptr, nbytes)`` for each contiguous copy.
+            workers: Number of copy workers of ``executor``.
+            executor: Copy pool that runs the jobs.
+            gate: Optional semaphore that limits concurrent batches. Wait
+                time for the gate is included in the returned wait time.
+
+        Returns:
+            ``(wait_seconds, memmove_seconds)``: summed wait time and
+            memmove time of the batch's copy jobs.
+        """
+        wait_seconds = 0.0
+        acquired = False
+        try:
+            if gate is not None:
+                gate_started = time.perf_counter()
+                gate.acquire()
+                acquired = True
+                wait_seconds += time.perf_counter() - gate_started
+            jobs = _plan_copy_jobs(copies, workers)
+            if not jobs:
+                return wait_seconds, 0.0
+            futures = []
+            for job in jobs:
+                submitted_at = time.perf_counter()
+                futures.append(executor.submit(_run_copy_job, job, submitted_at))
+            # Wait for every job before raising so no copy still writes into
+            # an L1 buffer or SDK buffer on failure.
+            wait(futures)
+            memmove_seconds = 0.0
+            for future in futures:
+                job_wait_seconds, job_memmove_seconds = future.result()
+                wait_seconds += job_wait_seconds
+                memmove_seconds += job_memmove_seconds
+            return wait_seconds, memmove_seconds
+        finally:
+            if gate is not None and acquired:
+                gate.release()
+
     def _copy_into_write_buffers(
         self,
         objects: Sequence[MemoryObj],
         write_buffers: Sequence[YuanrongWriteBuffer],
-    ) -> None:
-        """Copy L1 objects into SDK write buffers on the copy workers.
+    ) -> tuple[float, float]:
+        """Copy L1 objects into SDK write buffers on the store copy workers.
 
         Args:
             objects: The L1 objects to copy, one per buffer.
             write_buffers: Writable buffers from one ``mcreate`` call, in
                 the order of ``objects``.
+
+        Returns:
+            ``(wait_seconds, memmove_seconds)``: summed wait time and
+            memmove time of this batch's copy jobs.
         """
         copies = [
             (
@@ -975,15 +1152,14 @@ class YuanrongL2Adapter(L2AdapterInterface):
             )
             for obj, write_buffer in zip(objects, write_buffers, strict=True)
         ]
-        jobs = _plan_copy_jobs(copies, self._copy_workers)
-        if not jobs:
-            return
-        futures = [self._copy_executor.submit(_copy_segments, job) for job in jobs]
         # Wait for every job before returning so the publish call sees every
         # buffer filled and no copy still writes into a buffer on failure.
-        wait(futures)
-        for future in futures:
-            future.result()
+        return self._run_copy_jobs(
+            copies,
+            self._store_copy_workers,
+            self._store_copy_executor,
+            self._store_copy_semaphore,
+        )
 
 
 register_l2_adapter_type("yuanrong", YuanrongL2AdapterConfig)
