@@ -4,7 +4,8 @@
 The adapter keeps KV cache objects in the host memory of a local
 yuanrong-datasystem worker through :class:`YuanrongKVClient`.  Blocking SDK
 calls run on a bounded thread pool, so the L2 controller threads never wait
-for the worker.
+for the worker.  Bulk copies between L1 objects and SDK buffers run on a
+separate copy pool with GIL-releasing ``ctypes.memmove``.
 """
 
 # Future
@@ -46,6 +47,7 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 from lmcache.v1.distributed.l2_adapters.yuanrong_client import (
     YuanrongKVClient,
     YuanrongKVClientInterface,
+    YuanrongWriteBuffer,
     object_key_to_yuanrong_key,
 )
 from lmcache.v1.platform import create_event_notifier
@@ -230,10 +232,11 @@ class _TaskTimer:
     The total runs from the ``submit_*_task`` call until the result is
     recorded.  It splits into the time the task waited in the executor queue
     (``queue``), the time of the SDK calls the task made (``data_system``),
-    and the rest: key encoding, batch splitting, copies into the L1 objects
-    and bookkeeping (``lmcache``).  On a load, ``copy`` is the part of
-    ``lmcache`` spent copying the SDK buffers into the L1 objects; it is the
-    wall-clock time of each SDK batch's parallel copy phase.
+    and the rest: key encoding, batch splitting, copies into and out of the
+    SDK buffers and bookkeeping (``lmcache``).  ``copy`` is the part of
+    ``lmcache`` spent copying: on a load, from the SDK buffers into the L1
+    objects; on a store, from the L1 objects into the SDK write buffers.  It
+    is the wall-clock time of each SDK batch's parallel copy phase.
     """
 
     def __init__(self, submitted_at: float) -> None:
@@ -261,7 +264,7 @@ class _TaskTimer:
         self._data_system_seconds += seconds
 
     def add_copy(self, seconds: float) -> None:
-        """Add the duration of one batch's copy phase into L1 objects.
+        """Add the duration of one batch's copy phase.
 
         Args:
             seconds: Elapsed wall-clock time of the copy phase.
@@ -290,7 +293,7 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
     - ``connect_timeout_ms``: connection timeout of the SDK client.
     - ``request_timeout_ms``: timeout of one SDK call.
     - ``num_workers``: worker threads for blocking SDK calls.
-    - ``copy_workers``: threads that copy loaded buffers into L1 objects.
+    - ``copy_workers``: threads that copy between L1 objects and SDK buffers.
     - ``max_capacity_gb``: capacity used by inherited L2 usage accounting.
     """
 
@@ -349,8 +352,8 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
             "(default 0: use connect_timeout_ms)\n"
             "- num_workers (int): worker threads for blocking SDK calls "
             "(default 4)\n"
-            "- copy_workers (int): threads that copy loaded buffers into L1 "
-            "objects (default 4)\n"
+            "- copy_workers (int): threads that copy between L1 objects and "
+            "SDK buffers (default 4)\n"
             "- max_capacity_gb (float): capacity for get_usage (default 0 = disabled)\n"
             "- eviction (dict): optional, see L2AdapterConfigBase"
         )
@@ -613,35 +616,47 @@ class YuanrongL2Adapter(L2AdapterInterface):
         """
         timer = _TaskTimer(submitted_at)
         timer.start()
-        # The SDK takes the length of a value from the item count of the
-        # buffer, so every object is passed as a view of bytes.
-        values = [memoryview(obj.byte_array).cast("B") for obj in objects]
+        sizes = [memoryview(obj.byte_array).cast("B").nbytes for obj in objects]
         names = [object_key_to_yuanrong_key(key) for key in keys]
-        payload_sizes = [value.nbytes for value in values]
         transferred = 0
         success = True
         new_keys: list[ObjectKey] = []
         new_sizes: list[int] = []
         try:
-            for start, end in _split_batch(payload_sizes):
-                call_bytes = sum(payload_sizes[start:end])
+            for start, end in _split_batch(sizes):
+                call_bytes = sum(sizes[start:end])
+                batch_sdk_seconds = 0.0
                 try:
-                    call_start = time.perf_counter()
                     try:
-                        failed = self._kv_client.mset(
-                            names[start:end], values[start:end]
-                        )
+                        call_start = time.perf_counter()
+                        try:
+                            write_buffers = self._kv_client.mcreate(
+                                names[start:end], sizes[start:end]
+                            )
+                        finally:
+                            batch_sdk_seconds += time.perf_counter() - call_start
+                        copy_start = time.perf_counter()
+                        try:
+                            self._copy_into_write_buffers(
+                                objects[start:end], write_buffers
+                            )
+                        finally:
+                            timer.add_copy(time.perf_counter() - copy_start)
+                        call_start = time.perf_counter()
+                        try:
+                            self._kv_client.mset_buffers(write_buffers)
+                        finally:
+                            batch_sdk_seconds += time.perf_counter() - call_start
                     finally:
-                        elapsed_seconds = time.perf_counter() - call_start
-                        timer.add_data_system(elapsed_seconds)
+                        timer.add_data_system(batch_sdk_seconds)
                         logger.info(
                             "Yuanrong store_kvc took %.3f ms, bytes=%d",
-                            elapsed_seconds * 1000.0,
+                            batch_sdk_seconds * 1000.0,
                             call_bytes,
                         )
                 except RuntimeError:
-                    # Only this call failed. Keys that earlier calls of the
-                    # task stored stay stored.
+                    # Only this batch failed. Keys that earlier batches of
+                    # the task stored stay stored.
                     logger.exception(
                         "YuanrongL2Adapter store task %d failed to write keys %d to %d",
                         task_id,
@@ -650,19 +665,8 @@ class YuanrongL2Adapter(L2AdapterInterface):
                     )
                     success = False
                     continue
-                rejected = set(failed)
-                accepted = [
-                    (key, size)
-                    for key, name, size in zip(
-                        keys[start:end],
-                        names[start:end],
-                        payload_sizes[start:end],
-                        strict=True,
-                    )
-                    if name not in rejected
-                ]
-                transferred += sum(size for _, size in accepted)
-                success = success and len(accepted) == end - start
+                accepted = list(zip(keys[start:end], sizes[start:end], strict=True))
+                transferred += call_bytes
                 self._record_stored(accepted, new_keys, new_sizes)
         except Exception:
             logger.exception("YuanrongL2Adapter store task %d failed", task_id)
@@ -673,18 +677,19 @@ class YuanrongL2Adapter(L2AdapterInterface):
             if not success:
                 self._failed_task_count += 1
         self._notify_keys_stored(new_keys, new_sizes)
-        total_ms, queue_ms, data_system_ms, lmcache_ms, _copy_ms = timer.summary()
+        total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms = timer.summary()
         logger.info(
             "YuanrongL2Adapter store task %d took %.3f ms "
-            "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), "
-            "keys=%d, bytes=%d",
+            "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms, "
+            "copy %.3f ms), keys=%d, bytes=%d",
             task_id,
             total_ms,
             queue_ms,
             data_system_ms,
             lmcache_ms,
+            copy_ms,
             len(keys),
-            sum(payload_sizes),
+            sum(sizes),
         )
         self._store_efd.notify()
 
@@ -945,6 +950,40 @@ class YuanrongL2Adapter(L2AdapterInterface):
             for key in keys:
                 deleted_keys.append(key)
                 deleted_sizes.append(self._key_sizes.pop(key, 0))
+
+    def _copy_into_write_buffers(
+        self,
+        objects: Sequence[MemoryObj],
+        write_buffers: Sequence[YuanrongWriteBuffer],
+    ) -> None:
+        """Copy L1 objects into SDK write buffers on the copy workers.
+
+        Args:
+            objects: The L1 objects to copy, one per buffer.
+            write_buffers: Writable buffers from one ``mcreate`` call, in
+                the order of ``objects``.
+        """
+        copies = [
+            (
+                int(
+                    np.frombuffer(
+                        write_buffer.view.cast("B"), dtype=np.uint8
+                    ).ctypes.data
+                ),
+                obj.data_ptr,
+                write_buffer.view.nbytes,
+            )
+            for obj, write_buffer in zip(objects, write_buffers, strict=True)
+        ]
+        jobs = _plan_copy_jobs(copies, self._copy_workers)
+        if not jobs:
+            return
+        futures = [self._copy_executor.submit(_copy_segments, job) for job in jobs]
+        # Wait for every job before returning so the publish call sees every
+        # buffer filled and no copy still writes into a buffer on failure.
+        wait(futures)
+        for future in futures:
+            future.result()
 
 
 register_l2_adapter_type("yuanrong", YuanrongL2AdapterConfig)

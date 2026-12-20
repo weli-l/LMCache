@@ -14,6 +14,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 import re
 
@@ -62,6 +63,21 @@ def object_key_to_yuanrong_key(key: ObjectKey) -> str:
     )
 
 
+@dataclass(frozen=True)
+class YuanrongWriteBuffer:
+    """A writable object buffer created by :meth:`mcreate`.
+
+    Attributes:
+        handle: Opaque SDK buffer object passed back to
+            :meth:`mset_buffers`.
+        view: Writable memoryview of the object memory, with byte items.
+            The caller fills it before the buffer is published.
+    """
+
+    handle: object
+    view: memoryview
+
+
 @runtime_checkable
 class YuanrongKVClientInterface(Protocol):
     """The yuanrong ``KVClient`` calls the L2 adapter uses.
@@ -82,6 +98,39 @@ class YuanrongKVClientInterface(Protocol):
 
         Raises:
             RuntimeError: If the call fails.
+        """
+        ...
+
+    def mcreate(
+        self, keys: Sequence[str], sizes: Sequence[int]
+    ) -> list[YuanrongWriteBuffer]:
+        """Create writable object buffers that are published by
+        :meth:`mset_buffers`.
+
+        The caller fills the returned buffers and then publishes them, so
+        the bulk copy runs outside the GIL-held SDK calls.
+
+        Args:
+            keys: The keys the buffers will be stored under.
+            sizes: Byte size of each object, one per key.
+
+        Returns:
+            One buffer per key, in the order of ``keys``.
+
+        Raises:
+            RuntimeError: If the call fails.
+        """
+        ...
+
+    def mset_buffers(self, buffers: Sequence[YuanrongWriteBuffer]) -> None:
+        """Publish buffers created by one :meth:`mcreate` call.
+
+        Args:
+            buffers: The filled buffers to publish.
+
+        Raises:
+            RuntimeError: If the call fails, also when the worker rejects
+                a key of the batch; the SDK reports no per-key result.
         """
         ...
 
@@ -193,6 +242,25 @@ class YuanrongKVClient(YuanrongKVClientInterface):
             ttl_second=0,
             existence_opt=self._existence_opt,
         )
+
+    def mcreate(
+        self, keys: Sequence[str], sizes: Sequence[int]
+    ) -> list[YuanrongWriteBuffer]:
+        """See :meth:`YuanrongKVClientInterface.mcreate`."""
+        handles = self._client.mcreate(
+            list(keys),
+            list(sizes),
+            write_mode=self._write_mode,
+            ttl_second=0,
+        )
+        return [
+            YuanrongWriteBuffer(handle=handle, view=handle.MutableData())
+            for handle in handles
+        ]
+
+    def mset_buffers(self, buffers: Sequence[YuanrongWriteBuffer]) -> None:
+        """See :meth:`YuanrongKVClientInterface.mset_buffers`."""
+        self._client.mset_buffer([buffer.handle for buffer in buffers])
 
     def exist(self, keys: Sequence[str]) -> list[bool]:
         """See :meth:`YuanrongKVClientInterface.exist`."""

@@ -34,7 +34,7 @@ Source: `lmcache/v1/distributed/l2_adapters/yuanrong_l2_adapter.py` and
 
 | Module | Content |
 |---|---|
-| `yuanrong_client.py` | `object_key_to_yuanrong_key`, the `YuanrongKVClientInterface` protocol, and `YuanrongKVClient`, which imports `yr` and calls the SDK. |
+| `yuanrong_client.py` | `object_key_to_yuanrong_key`, `YuanrongWriteBuffer`, the `YuanrongKVClientInterface` protocol, and `YuanrongKVClient`, which imports `yr` and calls the SDK. |
 | `yuanrong_l2_adapter.py` | `YuanrongL2AdapterConfig`, `YuanrongL2Adapter`, and the registry entries. |
 
 The adapter modules are imported when `lmcache server` lists its adapter
@@ -54,23 +54,25 @@ imports cleanly without the SDK.
 
 | `L2AdapterInterface` method | yuanrong SDK call | Notes |
 |---|---|---|
-| `submit_store_task` | `mset(keys, vals, NONE_L2_CACHE_EVICT, 0, NONE)` | values are byte memoryviews of the L1 objects; no intermediate copy |
+| `submit_store_task` | `mcreate(keys, sizes, NONE_L2_CACHE_EVICT, 0)`, then `mset_buffer(buffers)` | the L1 objects are copied into the writable `MutableData()` buffers in parallel chunks across `copy_workers` threads before the publish call; no intermediate copy |
 | `submit_lookup_and_lock_task` | `exist(keys)` | the lock is a local reference count |
 | `submit_load_task` | `get_read_only_buffers(keys)`, then `immutable_data()` on each buffer | copied into the L1 object after a size check, in parallel chunks across `copy_workers` threads |
 | `submit_unlock` | none | decrements the local reference count |
 | `delete` | `delete(keys)` | skips locally locked keys |
 
 `WriteMode.NONE_L2_CACHE_EVICT` keeps objects in worker memory and makes
-them evictable when the worker runs out of memory. `ExistenceOpt.NONE`
-overwrites an existing object, because LMCache stores a key again after
-the chunk was evicted from L1 and recomputed.
+them evictable when the worker runs out of memory. `mcreate` creates
+buffers with `ExistenceOpt.NONE`, so publishing them overwrites an
+existing object, because LMCache stores a key again after the chunk was
+evicted from L1 and recomputed.
 
 Two properties of the SDK binding shape the adapter:
 
-- `mset` takes the length of a value from the item count of the Python
-  buffer, not from its byte size. The adapter therefore hands over each
-  object as `memoryview(obj.byte_array).cast("B")`. A float32 view would
-  store a quarter of the object.
+- `mcreate` returns buffers whose `MutableData()` memory the caller fills
+  before `mset_buffer` publishes them. The adapter copies the L1 objects
+  into those buffers with the copy workers, so the bulk copy runs outside
+  the GIL-held SDK calls instead of inside the SDK's own `mset` copy.
+  `mcreate` and `mset_buffer` hold the GIL for their own duration.
 - A memoryview returned by `immutable_data()` keeps the worker buffer
   that backs it alive. The adapter copies each value while the memoryview
   is still referenced and drops it afterwards.
@@ -115,9 +117,11 @@ that falls back to the builtin `hash`, for example with
 StoreController thread                yuanrong-l2 worker thread
   submit_store_task(keys, objs)
     task id under _lock
-    executor.submit(_store)  --->      mset(...)          one call per batch
-                                       account accepted keys
-    (polls the store event fd)         result under _lock
+    executor.submit(_store)  --->      mcreate(...)        one batch
+                                       copy objects into buffers (copy pool)
+    (polls the store event fd)         mset_buffer(...)    publish the batch
+                                       account the batch keys
+                                       result under _lock
                                    notify listeners
                                    store_efd.notify()  --->
     pop_completed_store_tasks()
@@ -126,9 +130,10 @@ StoreController thread                yuanrong-l2 worker thread
 - A `ThreadPoolExecutor` with `num_workers` threads runs the blocking
   SDK calls, so the controller threads never wait for the worker.
 - A second `ThreadPoolExecutor` with `copy_workers` threads copies loaded
-  buffers into the L1 objects. Each SDK batch is split into balanced
-  `ctypes.memmove` jobs; because `memmove` releases the GIL, chunks of one
-  object and batches of different load tasks copy in parallel.
+  buffers into the L1 objects and stored objects into the SDK write
+  buffers. Each SDK batch is split into balanced `ctypes.memmove` jobs;
+  because `memmove` releases the GIL, chunks of one object and batches of
+  different load or store tasks copy in parallel.
 - `_lock` protects the task-id counter, the three result maps, the
   lock reference counts, the key-size table and the closed flag. SDK
   calls and listener callbacks never run under `_lock`.
@@ -168,6 +173,13 @@ jobs and waits for the copy workers to finish that batch before the next
 SDK call. This keeps only one SDK batch's buffers alive per load task
 and bounds the copy phase to a single parallel step.
 
+Store copies use the same copy pool. For each store batch the adapter
+calls `mcreate` for writable buffers, copies the L1 objects into their
+`MutableData()` views with parallel `memmove` jobs, and then calls
+`mset_buffer` to publish the batch. Only the create and publish metadata
+calls hold the GIL; the bulk payload copy that the SDK's `mset` would do
+while holding the GIL runs on the copy workers instead.
+
 A call that waits for the worker is bounded by `request_timeout_ms`
 (9000 ms by default). Lower it when the server must stay responsive
 while a worker is unreachable.
@@ -181,8 +193,8 @@ transfer can be attributed to the yuanrong worker or to the adapter.
 |---|---|
 | `Yuanrong exists took %.3f ms, keys=%d` | once per `exist` call of a lookup task |
 | `Yuanrong load_kvc took %.3f ms, bytes=%d` | once per `get` call of a load task |
-| `Yuanrong store_kvc took %.3f ms, bytes=%d` | once per `mset` call of a store task |
-| `YuanrongL2Adapter <op> task %d took %.3f ms (queue %.3f ms, data_system %.3f ms, lmcache %.3f ms[, copy %.3f ms]), keys=%d[, bytes=%d]` | once per task; `copy` is only logged for load tasks |
+| `Yuanrong store_kvc took %.3f ms, bytes=%d` | once per store batch of a store task; the time is the sum of the `mcreate` and `mset_buffer` calls of that batch |
+| `YuanrongL2Adapter <op> task %d took %.3f ms (queue %.3f ms, data_system %.3f ms, lmcache %.3f ms[, copy %.3f ms]), keys=%d[, bytes=%d]` | once per task; `copy` is logged for load and store tasks |
 
 The call lines match the lines that the AscendStoreConnector backends of
 vLLM-Ascend log, so the logs of both stacks can be summarized by the same
@@ -198,12 +210,13 @@ total:
   another thread holds the GIL in an SDK call.
 - `data_system`: the sum of the SDK call times of the task.
 - `lmcache`: the rest of the task: key encoding, batch splitting, copies
-  from the SDK buffers into the L1 objects, lock bookkeeping and listener
-  notifications.  For a load task the line also carries `copy`: the
-  wall-clock time of the parallel copy phase that moves each SDK read
-  batch's buffers into the L1 objects with `ctypes.memmove`.  It is a
-  subset of `lmcache`; the rest of `lmcache` is key encoding, batch
-  splitting, lock bookkeeping and listener notifications.
+  between the L1 objects and the SDK buffers, lock bookkeeping and
+  listener notifications.  A load or store task line also carries `copy`:
+  the wall-clock time of the parallel copy phase that moves each SDK
+  batch with `ctypes.memmove` (on a load from the SDK read buffers into
+  the L1 objects; on a store from the L1 objects into the SDK write
+  buffers).  It is a subset of `lmcache`; the rest of `lmcache` is key
+  encoding, batch splitting, lock bookkeeping and listener notifications.
 
 `python -m lmcache.tools.yuanrong_latency_stats <log files or ->` parses
 both kinds of lines and prints per-operation count, average, percentiles
@@ -256,13 +269,14 @@ of the task achieved:
 
 | Operation | Outcome of a failed call |
 |---|---|
-| Store | The task fails. Keys that earlier calls of the task stored stay stored and accounted. |
+| Store | The task fails. Keys that earlier batches of the task stored stay stored and accounted. The keys of the failed batch are not counted, also those the worker may have published before the failure. |
 | Lookup | The bits of the keys in that call stay clear and the keys are not locked. |
 | Load | The bits of the keys in that call stay clear. |
 | Delete | The keys in that call stay counted. The error is logged; `delete` does not raise. |
 
-A store task also fails when the worker rejects individual keys, which
-`mset` reports without raising.
+A store batch also fails when the worker rejects a key: `mset_buffer`
+then raises `RuntimeError` for the whole batch and its error names no
+key.
 
 An exception that is not an SDK error ends the task at the point where
 it occurred. The worker function logs it and records a failed store task
@@ -317,7 +331,7 @@ object when two instances with different layouts share a pool.
 | `connect_timeout_ms` | `9000` | Connection timeout passed to `KVClient`. Also the request timeout when `request_timeout_ms` is `0`. |
 | `request_timeout_ms` | `0` | Timeout of one SDK call. `0` makes the SDK use `connect_timeout_ms`. |
 | `num_workers` | `4` | Threads that run SDK calls. |
-| `copy_workers` | `4` | Threads that copy loaded buffers into L1 objects. |
+| `copy_workers` | `4` | Threads that copy between L1 objects and SDK buffers. |
 | `max_capacity_gb` | `0` | Capacity for `get_usage()`; `0` disables usage-based eviction. |
 | `shared` | `false` | Set `true` when several instances use the same pool, so the coordinator reports the pool as shared. |
 | `eviction` | unset | Common L2 eviction block; see `overall.md`. |
@@ -336,10 +350,12 @@ means the pool rejected or could not serve some operations.
 `tests/v1/distributed/test_yuanrong_l2_adapter.py` drives the adapter
 through `L2AdapterInterface` with an in-memory fake of
 `YuanrongKVClientInterface`. The fake reproduces the SDK properties the
-adapter relies on: a value is as long as its item count and a delete
-reports only failed keys. The tests of `YuanrongKVClient` splice a fake
-`yr` package into `sys.modules` for the duration of one test; its client
-raises for a read in which no key exists, like the real one. The
-integration test in the same file goes through `create_l2_adapter` to the
-real SDK, covers a read in which no key exists, and runs only when
-`LMCACHE_YUANRONG_WORKER_ADDR` names a reachable worker.
+adapter relies on: `mcreate` returns writable buffers whose bytes are
+stored when `mset_buffers` publishes them, a rejected key makes that call
+raise without naming the key, and a delete reports only failed keys. The
+tests of `YuanrongKVClient` splice a fake `yr` package into `sys.modules`
+for the duration of one test; its client raises for a read in which no key
+exists, like the real one. The integration test in the same file goes
+through `create_l2_adapter` to the real SDK, covers a read in which no key
+exists, and runs only when `LMCACHE_YUANRONG_WORKER_ADDR` names a reachable
+worker.

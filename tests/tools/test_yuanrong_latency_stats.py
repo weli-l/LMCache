@@ -80,8 +80,8 @@ def test_parse_adapter_task_lines():
             "YuanrongL2Adapter lookup task 3 took 2.500 ms "
             "(queue 0.250 ms, data_system 2.000 ms, lmcache 0.250 ms), keys=8",
             "YuanrongL2Adapter store task 4 took 6.000 ms "
-            "(queue 1.000 ms, data_system 4.000 ms, lmcache 1.000 ms), "
-            "keys=2, bytes=128",
+            "(queue 1.000 ms, data_system 4.000 ms, lmcache 1.000 ms, "
+            "copy 0.500 ms), keys=2, bytes=128",
         ]
     )
 
@@ -101,6 +101,7 @@ def test_parse_adapter_task_lines():
                 "queue_ms": 1.0,
                 "data_system_ms": 4.0,
                 "lmcache_ms": 1.0,
+                "copy_ms": 0.5,
                 "keys": 2,
                 "bytes": 128,
             }

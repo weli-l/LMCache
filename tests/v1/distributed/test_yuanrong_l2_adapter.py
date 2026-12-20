@@ -41,6 +41,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 )
 from lmcache.v1.distributed.l2_adapters.yuanrong_client import (
     YuanrongKVClient,
+    YuanrongWriteBuffer,
     object_key_to_yuanrong_key,
 )
 from lmcache.v1.distributed.l2_adapters.yuanrong_l2_adapter import (
@@ -66,40 +67,72 @@ _MAX_KEYS_PER_CALL = 1000
 _MAX_BYTES_PER_CALL = 32 * _MIB
 
 
+class _FakeWriteHandle:
+    """Writable memory that backs one fake ``mcreate`` buffer."""
+
+    def __init__(self, key: str, size: int) -> None:
+        self.key = key
+        self.data = bytearray(size)
+
+
 class _FakeKVClient:
     """In-memory stand-in for ``YuanrongKVClient`` in adapter unit tests.
 
-    It reproduces the SDK behaviour the adapter relies on: a value is as
-    long as its item count (the SDK binding takes the length from the item
-    count, so a caller must pass byte items), and a delete reports only
-    the keys that failed.
+    It reproduces the SDK behaviour the adapter relies on: ``mcreate``
+    returns writable buffers whose bytes are stored when ``mset_buffers``
+    publishes them, and a rejected key makes that call raise without naming
+    the key.  A delete reports only the keys that failed.
     """
 
     def __init__(self) -> None:
         self.values: dict[str, bytes] = {}
-        #: (key count, payload bytes) of every ``mset`` call.
-        self.mset_calls: list[tuple[int, int]] = []
+        #: (key count, payload bytes) of every published store batch.
+        self.store_calls: list[tuple[int, int]] = []
         self.exist_sizes: list[int] = []
         self.get_sizes: list[int] = []
         self.delete_sizes: list[int] = []
-        self.mset_failed_keys: set[str] = set()
-        self.mset_error: Exception | None = None
+        self.store_failed_keys: set[str] = set()
+        self.mcreate_error: Exception | None = None
+        self.mset_buffers_error: Exception | None = None
         self.exist_error: Exception | None = None
         self.get_error: Exception | None = None
         self.delete_failed_keys: set[str] = set()
         self.delete_error: Exception | None = None
         self._lock = threading.Lock()
 
-    def mset(self, keys: Sequence[str], vals: Sequence[memoryview]) -> list[str]:
-        if self.mset_error is not None:
-            raise self.mset_error
+    def mcreate(
+        self, keys: Sequence[str], sizes: Sequence[int]
+    ) -> list[YuanrongWriteBuffer]:
+        if self.mcreate_error is not None:
+            raise self.mcreate_error
         with self._lock:
-            self.mset_calls.append((len(keys), sum(val.nbytes for val in vals)))
-            failed = [key for key in keys if key in self.mset_failed_keys]
-            for key, val in zip(keys, vals, strict=True):
-                if key not in self.mset_failed_keys:
-                    self.values[key] = bytes(val)[: len(val)]
-        return failed
+            return [
+                YuanrongWriteBuffer(handle=handle, view=memoryview(handle.data))
+                for handle in (
+                    _FakeWriteHandle(key, size)
+                    for key, size in zip(keys, sizes, strict=True)
+                )
+            ]
+
+    def mset_buffers(self, buffers: Sequence[YuanrongWriteBuffer]) -> None:
+        if self.mset_buffers_error is not None:
+            raise self.mset_buffers_error
+        with self._lock:
+            self.store_calls.append(
+                (len(buffers), sum(buffer.view.nbytes for buffer in buffers))
+            )
+            failed = False
+            for buffer in buffers:
+                handle = buffer.handle
+                assert isinstance(handle, _FakeWriteHandle)
+                if handle.key in self.store_failed_keys:
+                    failed = True
+                    continue
+                self.values[handle.key] = bytes(buffer.view.cast("B"))
+            if failed:
+                raise RuntimeError(
+                    "code: [K_RUNTIME_ERROR], msg: [Some objects set failed in worker]"
+                )
 
     def exist(self, keys: Sequence[str]) -> list[bool]:
         if self.exist_error is not None:
@@ -169,6 +202,25 @@ class _FakeSDKMSetCall:
     existence_opt: _FakeExistenceOpt
 
 
+@dataclass(frozen=True)
+class _FakeSDKMcreateCall:
+    keys: list[str]
+    sizes: list[int]
+    write_mode: _FakeWriteMode
+    ttl_second: int
+
+
+class _FakeSDKWriteBuffer:
+    """Stand-in for a buffer returned by ``KVClient.mcreate``."""
+
+    def __init__(self, key: str, size: int) -> None:
+        self.key = key
+        self._data = bytearray(size)
+
+    def MutableData(self) -> memoryview:  # noqa: N802
+        return memoryview(self._data)
+
+
 class _FakeSDKKVClient:
     """Stand-in for ``yr.datasystem.KVClient``.
 
@@ -190,6 +242,8 @@ class _FakeSDKKVClient:
         self.initialized = False
         self.values: dict[str, bytes] = {}
         self.mset_calls: list[_FakeSDKMSetCall] = []
+        self.mcreate_calls: list[_FakeSDKMcreateCall] = []
+        self.mset_buffer_calls: list[list[str]] = []
         self.deleted_batches: list[list[str]] = []
         # Code of the status a read reports when none of its keys exists.
         # Older SDKs name it K_NOT_FOUND; SDKs since 0.10 print the
@@ -228,6 +282,33 @@ class _FakeSDKKVClient:
         for key, val in zip(keys, vals, strict=True):
             self.values[key] = bytes(val)[: len(val)]
         return []
+
+    def mcreate(
+        self,
+        keys: Sequence[str],
+        sizes: Sequence[int],
+        write_mode: _FakeWriteMode,
+        ttl_second: int,
+    ) -> list[_FakeSDKWriteBuffer]:
+        self.mcreate_calls.append(
+            _FakeSDKMcreateCall(
+                keys=list(keys),
+                sizes=list(sizes),
+                write_mode=write_mode,
+                ttl_second=ttl_second,
+            )
+        )
+        self._raise_if_failed()
+        return [
+            _FakeSDKWriteBuffer(key, size)
+            for key, size in zip(keys, sizes, strict=True)
+        ]
+
+    def mset_buffer(self, buffers: Sequence[_FakeSDKWriteBuffer]) -> None:
+        self._raise_if_failed()
+        self.mset_buffer_calls.append([buffer.key for buffer in buffers])
+        for buffer in buffers:
+            self.values[buffer.key] = bytes(buffer.MutableData())
 
     def exist(self, keys: Sequence[str]) -> list[bool]:
         self._raise_if_failed()
@@ -603,21 +684,42 @@ class TestStoreLookupLoad:
         assert not any(bm.test(i) for i in range(2))
         assert adapter.report_status()["failed_task_count"] == 1
 
-    def test_store_fails_when_a_key_is_rejected(
+    def test_store_fails_when_the_worker_rejects_a_key(
         self, adapter: YuanrongL2Adapter, fake_client: _FakeKVClient
     ) -> None:
         keys = [create_object_key(0), create_object_key(1)]
-        fake_client.mset_failed_keys = {object_key_to_yuanrong_key(keys[1])}
+        fake_client.store_failed_keys = {object_key_to_yuanrong_key(keys[1])}
 
         result = store(adapter, keys, [create_memory_obj(), create_memory_obj()])
         assert not result.is_successful()
-        # The accepted key is stored and counted.
-        assert adapter.get_usage().total_bytes_used == 64
+        # The SDK reports no per-key result, so the batch is not accounted.
+        assert adapter.get_usage().total_bytes_used == 0
+        assert adapter.report_status()["failed_task_count"] == 1
 
-    def test_store_fails_when_the_call_raises(
+    def test_a_failed_batch_keeps_earlier_batches_accounted(
         self, adapter: YuanrongL2Adapter, fake_client: _FakeKVClient
     ) -> None:
-        fake_client.mset_error = RuntimeError("worker unreachable")
+        keys = [create_object_key(i) for i in range(_MAX_KEYS_PER_CALL + 1)]
+        fake_client.store_failed_keys = {object_key_to_yuanrong_key(keys[-1])}
+
+        result = store(
+            adapter,
+            keys,
+            [create_memory_obj() for _ in keys],
+            timeout=30.0,
+        )
+        assert not result.is_successful()
+        assert adapter.get_usage().total_bytes_used == _MAX_KEYS_PER_CALL * 64
+        assert adapter.report_status()["stored_object_count"] == _MAX_KEYS_PER_CALL
+
+    @pytest.mark.parametrize("error_attribute", ["mcreate_error", "mset_buffers_error"])
+    def test_store_fails_when_the_call_raises(
+        self,
+        adapter: YuanrongL2Adapter,
+        fake_client: _FakeKVClient,
+        error_attribute: str,
+    ) -> None:
+        setattr(fake_client, error_attribute, RuntimeError("worker unreachable"))
 
         result = store(adapter, [create_object_key(0)], [create_memory_obj()])
         assert not result.is_successful()
@@ -662,10 +764,27 @@ class TestStoreLookupLoad:
 
         result = store(adapter, keys, objects, timeout=30.0)
         assert result.is_successful()
-        payloads = [payload for _, payload in fake_client.mset_calls]
+        payloads = [payload for _, payload in fake_client.store_calls]
         assert len(payloads) > 1
         assert max(payloads) <= _MAX_BYTES_PER_CALL
         assert len(fake_client.values) == 20
+
+    def test_store_copies_each_large_object_across_chunks(
+        self, adapter: YuanrongL2Adapter, fake_client: _FakeKVClient
+    ) -> None:
+        keys = [create_object_key(i) for i in range(2)]
+        values = [1.5, -2.5]
+        objects = [
+            create_memory_obj(size=4 * _MIB, fill_value=value) for value in values
+        ]
+
+        result = store(adapter, keys, objects, timeout=30.0)
+
+        assert result.is_successful()
+        for key, value in zip(keys, values, strict=True):
+            stored = fake_client.values[object_key_to_yuanrong_key(key)]
+            expected = torch.full((4 * _MIB,), value, dtype=torch.float32)
+            assert stored == expected.numpy().tobytes()
 
     def test_load_of_large_objects_copies_all_bytes(
         self, adapter: YuanrongL2Adapter
@@ -695,7 +814,7 @@ class TestStoreLookupLoad:
         oversized = 2 * _MAX_BYTES_PER_CALL // 4
         store(adapter, [key], [create_memory_obj(size=oversized)])
 
-        assert fake_client.mset_calls == [(1, 2 * _MAX_BYTES_PER_CALL)]
+        assert fake_client.store_calls == [(1, 2 * _MAX_BYTES_PER_CALL)]
         bm = load(adapter, [key], [create_memory_obj(size=oversized)])
         assert bm is not None and bm.test(0) is True
 
@@ -712,11 +831,11 @@ class TestLatencyStats:
         lookup(adapter, [key])
         load(adapter, [key], [create_memory_obj(fill_value=0.0)])
 
-        assert "Yuanrong store_kvc took 1.000 ms, bytes=64" in adapter_logs
+        assert "Yuanrong store_kvc took 2.000 ms, bytes=64" in adapter_logs
         assert (
-            "YuanrongL2Adapter store task 0 took 4.000 ms "
-            "(queue 1.000 ms, data_system 1.000 ms, lmcache 2.000 ms), "
-            "keys=1, bytes=64"
+            "YuanrongL2Adapter store task 0 took 8.000 ms "
+            "(queue 1.000 ms, data_system 2.000 ms, lmcache 5.000 ms, "
+            "copy 1.000 ms), keys=1, bytes=64"
         ) in adapter_logs
         assert "Yuanrong exists took 1.000 ms, keys=1" in adapter_logs
         assert (
@@ -763,19 +882,20 @@ class TestLatencyStats:
             if message.startswith("Yuanrong store_kvc")
         ]
         assert call_logs == [
-            "Yuanrong store_kvc took 1.000 ms, bytes=64000",
-            "Yuanrong store_kvc took 1.000 ms, bytes=64",
+            "Yuanrong store_kvc took 2.000 ms, bytes=64000",
+            "Yuanrong store_kvc took 2.000 ms, bytes=64",
         ]
         assert (
-            "YuanrongL2Adapter store task 0 took 6.000 ms "
-            "(queue 1.000 ms, data_system 2.000 ms, lmcache 3.000 ms), "
+            "YuanrongL2Adapter store task 0 took 14.000 ms "
+            "(queue 1.000 ms, data_system 4.000 ms, lmcache 9.000 ms, "
+            "copy 2.000 ms), "
             f"keys={_MAX_KEYS_PER_CALL + 1}, bytes=64064"
         ) in adapter_logs
 
     @pytest.mark.parametrize(
         ("operation", "error_attribute", "expected_call_log"),
         [
-            ("store", "mset_error", "Yuanrong store_kvc took 1.000 ms, bytes=64"),
+            ("store", "mcreate_error", "Yuanrong store_kvc took 1.000 ms, bytes=64"),
             ("lookup", "exist_error", "Yuanrong exists took 1.000 ms, keys=1"),
             ("load", "get_error", "Yuanrong load_kvc took 1.000 ms, bytes=64"),
         ],
@@ -1135,6 +1255,32 @@ class TestYuanrongKVClient:
         assert call.existence_opt is _FakeExistenceOpt.NONE
         assert sdk.values == {"k0": b"kv-bytes", "k1": b"kv-bytes"}
 
+    def test_mcreate_and_mset_buffers_write_evictable_objects(
+        self, fake_sdk: _FakeSDK
+    ) -> None:
+        client = YuanrongKVClient("10.0.0.1", 31501)
+        sdk = fake_sdk.clients[0]
+
+        buffers = client.mcreate(["k0", "k1"], [8, 3])
+        assert [buffer.view.nbytes for buffer in buffers] == [8, 3]
+        buffers[0].view[:] = b"kv-bytes"
+        buffers[1].view[:] = b"new"
+        client.mset_buffers(buffers)
+
+        call = sdk.mcreate_calls[0]
+        assert call.keys == ["k0", "k1"]
+        assert call.sizes == [8, 3]
+        assert call.write_mode is _FakeWriteMode.NONE_L2_CACHE_EVICT
+        assert call.ttl_second == 0
+        assert sdk.mset_buffer_calls == [["k0", "k1"]]
+        assert sdk.values == {"k0": b"kv-bytes", "k1": b"new"}
+
+        # Storing a key again overwrites the object in place.
+        buffers = client.mcreate(["k0"], [3])
+        buffers[0].view[:] = b"old"
+        client.mset_buffers(buffers)
+        assert sdk.values["k0"] == b"old"
+
     def test_exist_and_delete_report_each_key(self, fake_sdk: _FakeSDK) -> None:
         client = YuanrongKVClient("10.0.0.1", 31501)
         client.mset(["k0"], [memoryview(b"kv-bytes")])
@@ -1168,15 +1314,20 @@ class TestYuanrongKVClient:
         # The key that exists is read again after the empty result.
         assert client.get(["k0"])[0] == b"kv-bytes"
 
-    @pytest.mark.parametrize("operation", ["mset", "exist", "get", "delete"])
+    @pytest.mark.parametrize(
+        "operation", ["mset", "mcreate", "mset_buffers", "exist", "get", "delete"]
+    )
     def test_an_sdk_error_is_raised_as_runtime_error(
         self, fake_sdk: _FakeSDK, operation: str
     ) -> None:
         client = YuanrongKVClient("10.0.0.1", 31501)
-        fake_sdk.clients[0].error = "code: [K_RUNTIME_ERROR], msg: [worker unavailable]"
         value = memoryview(b"kv-bytes")
+        buffers = client.mcreate(["k0"], [8])
+        fake_sdk.clients[0].error = "code: [K_RUNTIME_ERROR], msg: [worker unavailable]"
         operations = {
             "mset": lambda: client.mset(["k0"], [value]),
+            "mcreate": lambda: client.mcreate(["k0"], [8]),
+            "mset_buffers": lambda: client.mset_buffers(buffers),
             "exist": lambda: client.exist(["k0"]),
             "get": lambda: client.get(["k0"]),
             "delete": lambda: client.delete(["k0"]),

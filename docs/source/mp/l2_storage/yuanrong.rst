@@ -16,7 +16,8 @@ instead of recomputing the prefix.
 
 - Install the SDK in the Python environment of the ``lmcache server``
   process on every node that uses the adapter: ``pip install
-  openyuanrong-datasystem``.
+  openyuanrong-datasystem``.  The SDK must provide ``KVClient.mcreate``
+  and ``KVClient.mset_buffer``, which the store path uses.
 - Run one yuanrong worker on every node and one coordinator (or an etcd
   service) that all workers can reach.  ``worker_addr`` must equal the
   ``--worker_address`` of the local worker.
@@ -58,10 +59,10 @@ variables.
   ``0`` makes the SDK use ``connect_timeout_ms``.
 - ``num_workers`` (int, default ``4``): Number of worker threads that run
   SDK calls.
-- ``copy_workers`` (int, default ``4``): Number of threads that copy loaded
-  objects from yuanrong buffers into L1 buffers.  A load splits each SDK
-  read batch into parallel chunks, so raising this can shorten the copy
-  phase on servers with spare CPU and memory bandwidth.
+- ``copy_workers`` (int, default ``4``): Number of threads that copy
+  between L1 buffers and yuanrong buffers during loads and stores.  Each
+  SDK batch is split into parallel chunks, so raising this can shorten
+  the copy phase on servers with spare CPU and memory bandwidth.
 - ``max_capacity_gb`` (float, default ``0.0``): Aggregate capacity used by
   ``get_usage()``.  A value of ``0`` disables usage-based eviction.
 - ``shared`` (bool, default ``false``): Set ``true`` when several
@@ -95,6 +96,10 @@ when vLLM starts the LMCache server itself.
   threads using GIL-releasing ``ctypes.memmove`` calls.  Only one SDK read
   batch (at most 32 MiB, or one larger object) is held per load task at a
   time.
+- A store batch first creates writable yuanrong buffers with ``mcreate``,
+  copies the L1 objects into them in parallel with the same ``copy_workers``
+  threads, and then publishes the batch with ``mset_buffer``.  Only the
+  create and publish calls run inside the yuanrong SDK.
 - ``GET /status`` lists the adapter under ``storage_manager.l2_adapters``
   with its ``worker_addr``, ``stored_object_count`` and
   ``failed_task_count``. The last counter never resets; a value that grows
@@ -106,13 +111,15 @@ when vLLM starts the LMCache server itself.
 Every yuanrong SDK call and every adapter task logs its duration at
 ``INFO``, for example ``Yuanrong store_kvc took 12.345 ms,
 bytes=67108864`` and ``YuanrongL2Adapter store task 3 took 13.000 ms
-(queue 0.100 ms, data_system 12.000 ms, lmcache 0.900 ms), keys=1,
-bytes=67108864``.  ``queue`` is the wait for a worker thread,
+(queue 0.100 ms, data_system 12.000 ms, lmcache 0.900 ms, copy 0.500 ms),
+keys=1, bytes=67108864``.  ``queue`` is the wait for a worker thread,
 ``data_system`` the sum of the SDK calls of the task, and ``lmcache`` the
-rest of the task; the three add up to the total.  A load task line also
-has a ``copy`` field, the wall-clock time of each SDK batch's parallel
-copy phase from the SDK buffers into the L1 objects.  Summarize the lines
-with:
+rest of the task; the three add up to the total.  The ``store_kvc`` line
+is emitted once per store batch and reports the sum of its ``mcreate``
+and ``mset_buffer`` calls.  A load or store task line also has a ``copy``
+field, the wall-clock time of each SDK batch's parallel copy phase (from
+the SDK buffers into the L1 objects on a load, from the L1 objects into
+the SDK write buffers on a store).  Summarize the lines with:
 
 .. code-block:: bash
 
@@ -165,6 +172,8 @@ server prefetch stage tables (JSON keys ``lookup``, ``connector``,
    other Python thread in the ``lmcache server`` process runs until the
    call returns. The adapter keeps each call small (at most 1000 keys and
    32 MiB of payload), so a call to a healthy worker is as short as a
-   memory copy. A call to an unreachable worker blocks for up to
-   ``request_timeout_ms``. If the server logs show long stalls while a
-   worker is down, lower ``request_timeout_ms`` (for example to ``1000``).
+   metadata operation; the bulk payload copies of loads and stores run on
+   the copy workers, outside the GIL-held SDK calls. A call to an
+   unreachable worker blocks for up to ``request_timeout_ms``. If the
+   server logs show long stalls while a worker is down, lower
+   ``request_timeout_ms`` (for example to ``1000``).
