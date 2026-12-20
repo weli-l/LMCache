@@ -706,9 +706,9 @@ class TestLatencyStats:
         ) in adapter_logs
         assert "Yuanrong load_kvc took 1.000 ms, bytes=64" in adapter_logs
         assert (
-            "YuanrongL2Adapter load task 2 took 4.000 ms "
-            "(queue 1.000 ms, data_system 1.000 ms, lmcache 2.000 ms), "
-            "keys=1, bytes=64"
+            "YuanrongL2Adapter load task 2 took 6.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 4.000 ms, "
+            "copy 1.000 ms), keys=1, bytes=64"
         ) in adapter_logs
 
     def test_a_task_split_across_calls_logs_each_call(

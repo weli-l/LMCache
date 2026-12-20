@@ -7,8 +7,8 @@ AscendStoreConnector backends of vLLM-Ascend log the same ``<Backend> <op>
 took ...`` lines, so the same tool reads the logs of both stacks and its SDK
 call groups can be compared directly.  The tool also reads the multiprocess
 engine lookup, RPC and retrieve-wait lines plus the LMCache server retrieve,
-H2D/D2H transfer and prefetch lines, which split a request into engine, RPC
-and server time.
+store, H2D/D2H transfer, prefetch and prefetch stage lines, which split a
+request into engine, RPC and server time.
 
 Usage::
 
@@ -39,7 +39,8 @@ TASK_TIMING_PATTERN = re.compile(
     r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms\s+"
     r"\(queue\s+(?P<queue_ms>\d+(?:\.\d+)?)\s+ms,\s+"
     r"data_system\s+(?P<data_system_ms>\d+(?:\.\d+)?)\s+ms,\s+"
-    r"lmcache\s+(?P<lmcache_ms>\d+(?:\.\d+)?)\s+ms\),\s+"
+    r"lmcache\s+(?P<lmcache_ms>\d+(?:\.\d+)?)\s+ms"
+    r"(?:,\s+copy\s+(?P<copy_ms>\d+(?:\.\d+)?)\s+ms)?\),\s+"
     r"keys=(?P<keys>\d+)"
     r"(?:,\s+bytes=(?P<bytes>\d+))?"
 )
@@ -78,6 +79,27 @@ PREFETCH_TIMING_PATTERN = re.compile(
     r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms"
 )
 
+PREFETCH_STAGE_TIMING_PATTERN = re.compile(
+    r"Prefetch request\s+\d+\s+stages\s+took\s+"
+    r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms\s+"
+    r"\(wait\s+(?P<wait_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"lookup\s+(?P<lookup_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"plan\s+(?P<plan_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"load\s+(?P<load_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"finish\s+(?P<finish_ms>\d+(?:\.\d+)?)\s+ms\),\s+"
+    r"keys=(?P<keys>\d+),\s+l1_hit=(?P<l1_hit>\d+),\s+"
+    r"l2_hit=(?P<l2_hit>\d+)"
+)
+
+STORE_TIMING_PATTERN = re.compile(
+    r"Stored\s+(?P<tokens>\d+)\s+of\s+(?P<requested_tokens>\d+)\s+"
+    r"requested tokens\s+in\s+(?P<elapsed_s>\d+(?:\.\d+)?)\s+seconds\s+"
+    r"\(l1_reserve\s+(?P<l1_reserve_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"d2h\s+(?P<d2h_ms>\d+(?:\.\d+)?)\s+ms,\s+"
+    r"other\s+(?P<other_ms>\d+(?:\.\d+)?)\s+ms\),\s+"
+    r"bytes=(?P<bytes>\d+)"
+)
+
 TRANSFER_TIMING_PATTERN = re.compile(
     r"LMCacheServer\s+(?P<direction>H2D|D2H)\s+transfer\s+took\s+"
     r"(?P<elapsed_ms>\d+(?:\.\d+)?)\s+ms\s+"
@@ -94,7 +116,9 @@ CONNECTOR_GROUPS = (
     "LMCacheMP/retrieve",
 )
 SERVER_RETRIEVE_GROUP = "LMCacheServer/retrieve"
+SERVER_STORE_GROUP = "LMCacheServer/store"
 SERVER_PREFETCH_GROUP = "LMCacheServer/prefetch"
+SERVER_PREFETCH_STAGES_GROUP = "LMCacheServer/prefetch_stages"
 SERVER_H2D_GROUP = "LMCacheServer/h2d"
 SERVER_D2H_GROUP = "LMCacheServer/d2h"
 SERVER_TRANSFER_GROUPS = {
@@ -123,6 +147,7 @@ _TASK_COLUMNS = (
     "avg_queue_ms",
     "avg_data_system_ms",
     "avg_lmcache_ms",
+    "avg_copy_ms",
     "total_mb",
     "throughput_mb_s",
 )
@@ -166,6 +191,39 @@ _PREFETCH_COLUMNS = (
     "avg_requested_keys",
     "avg_l1_keys",
     "avg_l2_keys",
+)
+_PREFETCH_STAGE_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "avg_wait_ms",
+    "avg_lookup_ms",
+    "avg_plan_ms",
+    "avg_load_ms",
+    "avg_finish_ms",
+    "avg_keys",
+    "avg_l1_hit",
+    "avg_l2_hit",
+)
+_STORE_COLUMNS = (
+    "count",
+    "avg_ms",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "avg_l1_reserve_ms",
+    "avg_d2h_ms",
+    "avg_other_ms",
+    "avg_tokens",
+    "avg_requested_tokens",
+    "total_mb",
+    "throughput_mb_s",
 )
 _TRANSFER_COLUMNS = (
     "count",
@@ -222,7 +280,8 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
         ``YuanrongL2Adapter/lookup``, ``/load`` and ``/store``, engine
         timings as ``LMCacheMP/lookup``, ``/retrieve_rpc``, ``/store_rpc``
         and ``/retrieve``, and server timings as ``LMCacheServer/retrieve``,
-        ``/h2d``, ``/d2h`` and ``/prefetch``.
+        ``/store``, ``/h2d``, ``/d2h``, ``/prefetch`` and
+        ``/prefetch_stages``.
     """
     records: dict[str, list[dict[str, int | float]]] = defaultdict(list)
     for line in lines:
@@ -267,6 +326,21 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
             )
             continue
 
+        store_match = STORE_TIMING_PATTERN.search(line)
+        if store_match is not None:
+            records[SERVER_STORE_GROUP].append(
+                {
+                    "elapsed_ms": float(store_match.group("elapsed_s")) * 1000,
+                    "l1_reserve_ms": float(store_match.group("l1_reserve_ms")),
+                    "d2h_ms": float(store_match.group("d2h_ms")),
+                    "other_ms": float(store_match.group("other_ms")),
+                    "tokens": int(store_match.group("tokens")),
+                    "requested_tokens": int(store_match.group("requested_tokens")),
+                    "bytes": int(store_match.group("bytes")),
+                }
+            )
+            continue
+
         prefetch_match = PREFETCH_TIMING_PATTERN.search(line)
         if prefetch_match is not None:
             records[SERVER_PREFETCH_GROUP].append(
@@ -276,6 +350,23 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
                     "requested_keys": int(prefetch_match.group("requested_keys")),
                     "l1_keys": int(prefetch_match.group("l1_keys")),
                     "l2_keys": int(prefetch_match.group("l2_keys")),
+                }
+            )
+            continue
+
+        prefetch_stage_match = PREFETCH_STAGE_TIMING_PATTERN.search(line)
+        if prefetch_stage_match is not None:
+            records[SERVER_PREFETCH_STAGES_GROUP].append(
+                {
+                    "elapsed_ms": float(prefetch_stage_match.group("elapsed_ms")),
+                    "wait_ms": float(prefetch_stage_match.group("wait_ms")),
+                    "lookup_ms": float(prefetch_stage_match.group("lookup_ms")),
+                    "plan_ms": float(prefetch_stage_match.group("plan_ms")),
+                    "load_ms": float(prefetch_stage_match.group("load_ms")),
+                    "finish_ms": float(prefetch_stage_match.group("finish_ms")),
+                    "keys": int(prefetch_stage_match.group("keys")),
+                    "l1_hit": int(prefetch_stage_match.group("l1_hit")),
+                    "l2_hit": int(prefetch_stage_match.group("l2_hit")),
                 }
             )
             continue
@@ -300,6 +391,8 @@ def parse_lines(lines: Iterable[str]) -> dict[str, list[dict[str, int | float]]]
                 "lmcache_ms": float(task_match.group("lmcache_ms")),
                 "keys": int(task_match.group("keys")),
             }
+            if task_match.group("copy_ms") is not None:
+                record["copy_ms"] = float(task_match.group("copy_ms"))
             if task_match.group("bytes") is not None:
                 record["bytes"] = int(task_match.group("bytes"))
             records[group_key("YuanrongL2Adapter", task_match.group("op"))].append(
@@ -361,7 +454,7 @@ def summarize_parts(
     summary = summarize(records)
     count = len(records)
     for name in fields:
-        total = sum(float(record[name]) for record in records)
+        total = sum(float(record.get(name, 0.0)) for record in records)
         summary[f"avg_{name}"] = total / count if count else 0.0
     return summary
 
@@ -370,7 +463,9 @@ def summarize_tasks(
     records: list[dict[str, int | float]],
 ) -> dict[str, int | float]:
     """Summarize adapter task records, adding the average of each time part."""
-    return summarize_parts(records, ("queue_ms", "data_system_ms", "lmcache_ms"))
+    return summarize_parts(
+        records, ("queue_ms", "data_system_ms", "lmcache_ms", "copy_ms")
+    )
 
 
 def merge_records(
@@ -482,10 +577,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         for group, records in sorted(records_by_group.items())
         if group == SERVER_RETRIEVE_GROUP
     }
+    server_store_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group == SERVER_STORE_GROUP
+    }
     server_prefetch_records = {
         group: records
         for group, records in sorted(records_by_group.items())
         if group == SERVER_PREFETCH_GROUP
+    }
+    server_prefetch_stage_records = {
+        group: records
+        for group, records in sorted(records_by_group.items())
+        if group == SERVER_PREFETCH_STAGES_GROUP
     }
     server_h2d_records = {
         group: records
@@ -502,7 +607,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         - {
             LOOKUP_GROUP,
             SERVER_RETRIEVE_GROUP,
+            SERVER_STORE_GROUP,
             SERVER_PREFETCH_GROUP,
+            SERVER_PREFETCH_STAGES_GROUP,
             SERVER_H2D_GROUP,
             SERVER_D2H_GROUP,
         }
@@ -557,6 +664,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         server_retrieve_summaries["overall"] = summarize_parts(
             merge_records(server_retrieve_records), server_retrieve_fields
         )
+    server_store_fields = (
+        "l1_reserve_ms",
+        "d2h_ms",
+        "other_ms",
+        "tokens",
+        "requested_tokens",
+    )
+    server_store_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_parts(records, server_store_fields)
+        for group, records in server_store_records.items()
+    }
+    if server_store_records:
+        server_store_summaries["overall"] = summarize_parts(
+            merge_records(server_store_records), server_store_fields
+        )
     server_prefetch_fields = (
         "keys",
         "requested_keys",
@@ -570,6 +692,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if server_prefetch_records:
         server_prefetch_summaries["overall"] = summarize_parts(
             merge_records(server_prefetch_records), server_prefetch_fields
+        )
+    server_prefetch_stage_fields = (
+        "wait_ms",
+        "lookup_ms",
+        "plan_ms",
+        "load_ms",
+        "finish_ms",
+        "keys",
+        "l1_hit",
+        "l2_hit",
+    )
+    server_prefetch_stage_summaries: dict[str, dict[str, int | float]] = {
+        group: summarize_parts(records, server_prefetch_stage_fields)
+        for group, records in server_prefetch_stage_records.items()
+    }
+    if server_prefetch_stage_records:
+        server_prefetch_stage_summaries["overall"] = summarize_parts(
+            merge_records(server_prefetch_stage_records),
+            server_prefetch_stage_fields,
         )
     server_transfer_fields = ("tokens",)
     server_h2d_summaries: dict[str, dict[str, int | float]] = {
@@ -598,7 +739,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "lookup": lookup_summaries,
                     "connector": connector_summaries,
                     "server_retrieve": server_retrieve_summaries,
+                    "server_store": server_store_summaries,
                     "server_prefetch": server_prefetch_summaries,
+                    "server_prefetch_stages": server_prefetch_stage_summaries,
                     "server_h2d": server_h2d_summaries,
                     "server_d2h": server_d2h_summaries,
                 },
@@ -635,10 +778,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             "LMCache server retrieve timings:\n"
             + format_table(server_retrieve_summaries, "name", _RETRIEVE_COLUMNS)
         )
+    if server_store_summaries:
+        sections.append(
+            "LMCache server store timings:\n"
+            + format_table(server_store_summaries, "name", _STORE_COLUMNS)
+        )
     if server_prefetch_summaries:
         sections.append(
             "LMCache server prefetch timings:\n"
             + format_table(server_prefetch_summaries, "name", _PREFETCH_COLUMNS)
+        )
+    if server_prefetch_stage_summaries:
+        sections.append(
+            "LMCache server prefetch stage timings:\n"
+            + format_table(
+                server_prefetch_stage_summaries,
+                "name",
+                _PREFETCH_STAGE_COLUMNS,
+            )
         )
     if server_h2d_summaries:
         sections.append(

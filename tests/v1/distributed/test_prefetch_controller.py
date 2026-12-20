@@ -15,6 +15,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
+import logging
+import re
 import time
 
 # Third Party
@@ -63,6 +65,9 @@ from lmcache.v1.distributed.l2_adapters.raw_block import RawBlockCore, encode_ob
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
     RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
+)
+from lmcache.v1.distributed.storage_controllers import (
+    prefetch_controller as prefetch_controller_module,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
@@ -417,6 +422,48 @@ class TestLifecycle:
 # =============================================================================
 # Single adapter
 # =============================================================================
+
+
+def test_prefetch_logs_stage_timings(l1_manager):
+    """A completed prefetch logs its wait/lookup/plan/load/finish stages."""
+    adapter = make_adapter()
+    layout = make_layout()
+    keys = [make_object_key(i) for i in range(2)]
+    store_keys_in_l2(adapter, keys, layout)
+    ctrl = make_controller(l1_manager, [adapter])
+    messages: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Handler()
+    logger = logging.getLogger(prefetch_controller_module.logger.name)
+    logger.addHandler(handler)
+    try:
+        ctrl.start()
+        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        result = wait_for_result(ctrl, req_id)
+        assert row_bits(result) == [0, 1]
+        l1_manager.finish_read(keys)
+    finally:
+        logger.removeHandler(handler)
+        ctrl.stop()
+        adapter.close()
+
+    stage_lines = [m for m in messages if " stages took " in m]
+    assert len(stage_lines) == 1
+    match = re.fullmatch(
+        r"Prefetch request (\d+) stages took ([0-9.]+) ms "
+        r"\(wait ([0-9.]+) ms, lookup ([0-9.]+) ms, plan ([0-9.]+) ms, "
+        r"load ([0-9.]+) ms, finish ([0-9.]+) ms\), "
+        r"keys=2, l1_hit=0, l2_hit=2",
+        stage_lines[0],
+    )
+    assert match is not None
+    assert int(match.group(1)) == req_id
+    for value in match.groups()[1:]:
+        assert float(value) >= 0.0
 
 
 class TestSingleAdapterPrefetch:

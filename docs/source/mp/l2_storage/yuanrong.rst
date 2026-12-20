@@ -101,7 +101,9 @@ bytes=67108864`` and ``YuanrongL2Adapter store task 3 took 13.000 ms
 (queue 0.100 ms, data_system 12.000 ms, lmcache 0.900 ms), keys=1,
 bytes=67108864``.  ``queue`` is the wait for a worker thread,
 ``data_system`` the sum of the SDK calls of the task, and ``lmcache`` the
-rest of the task; the three add up to the total.  Summarize the lines
+rest of the task; the three add up to the total.  A load task line also
+has a ``copy`` field, the part of ``lmcache`` spent copying from the SDK
+buffers into the L1 objects.  Summarize the lines
 with:
 
 .. code-block:: bash
@@ -127,18 +129,27 @@ Multiprocess engine and server latency lines are parsed as well:
   h2d N ms, other N ms), bytes=...``.  ``h2d`` is the time to enqueue the
   asynchronous device copies; device completion is visible in the engine
   retrieve wait.
+- Server store: ``Stored N of M requested tokens in X seconds (l1_reserve
+  N ms, d2h N ms, other N ms), bytes=...``.  ``l1_reserve`` is the L1
+  write reservation, ``d2h`` the time to enqueue the asynchronous D2H
+  copies and ``other`` the remainder.
 - Server H2D/D2H device transfer: ``LMCacheServer H2D transfer took N ms
   (bytes=..., tokens=...), request_id=...`` and ``LMCacheServer D2H
   transfer took N ms (bytes=..., tokens=...), request_id=...``.  These
   sum stream timing-event pairs recorded around each ``transfer_object_group``
   and ``transfer_unfull_chunk`` call of the operation, so they measure
   device-stream copy time without L1 reads, producer waits or Python gaps.
-- Server prefetch: ``Prefetch request completed (L1+L2): ... in N ms``.
+- Server prefetch: ``Prefetch request completed (L1+L2): ... in N ms`` and
+  ``Prefetch request N stages took ... (wait ..., lookup ..., plan ...,
+  load ..., finish ...), keys=..., l1_hit=..., l2_hit=...``.  The stage
+  line splits one prefetch into admission wait, lookup, planning/reserve,
+  L2 load wait and completion.
 
 The tool prints these as separate lookup, engine RPC / retrieve wait,
-server retrieve, server H2D, server D2H and server prefetch tables (JSON
-keys ``lookup``, ``connector``, ``server_retrieve``, ``server_h2d``,
-``server_d2h`` and ``server_prefetch``).
+server retrieve, server store, server H2D, server D2H, server prefetch and
+server prefetch stage tables (JSON keys ``lookup``, ``connector``,
+``server_retrieve``, ``server_store``, ``server_h2d``, ``server_d2h``,
+``server_prefetch`` and ``server_prefetch_stages``).
 
 .. note::
 

@@ -171,7 +171,7 @@ transfer can be attributed to the yuanrong worker or to the adapter.
 | `Yuanrong exists took %.3f ms, keys=%d` | once per `exist` call of a lookup task |
 | `Yuanrong load_kvc took %.3f ms, bytes=%d` | once per `get` call of a load task |
 | `Yuanrong store_kvc took %.3f ms, bytes=%d` | once per `mset` call of a store task |
-| `YuanrongL2Adapter <op> task %d took %.3f ms (queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), keys=%d[, bytes=%d]` | once per task |
+| `YuanrongL2Adapter <op> task %d took %.3f ms (queue %.3f ms, data_system %.3f ms, lmcache %.3f ms[, copy %.3f ms]), keys=%d[, bytes=%d]` | once per task; `copy` is only logged for load tasks |
 
 The call lines match the lines that the AscendStoreConnector backends of
 vLLM-Ascend log, so the logs of both stacks can be summarized by the same
@@ -188,7 +188,10 @@ total:
 - `data_system`: the sum of the SDK call times of the task.
 - `lmcache`: the rest of the task: key encoding, batch splitting, copies
   from the SDK buffers into the L1 objects, lock bookkeeping and listener
-  notifications.
+  notifications.  For a load task the line also carries `copy`: the part
+  of `lmcache` spent in `np.copyto` from the SDK read-only buffers into
+  the L1 objects.  The rest of `lmcache` is key encoding, batch splitting,
+  lock bookkeeping and listener notifications.
 
 `python -m lmcache.tools.yuanrong_latency_stats <log files or ->` parses
 both kinds of lines and prints per-operation count, average, percentiles
@@ -205,13 +208,20 @@ in the server transfer:
 | `LMCacheMP %s RPC took %.3f ms, request_id=%s` | once per engine store or retrieve RPC round trip (`store` / `retrieve`) |
 | `LMCacheMP retrieve finished in %.3f ms, request_id=%s` | once per retrieve, from submit until the worker observes completion |
 | `Retrieved %d tokens in %.3f seconds (l1_read %.3f ms, h2d %.3f ms, other %.3f ms), bytes=%d` | once per server retrieve; `l1_read` is the storage read, `h2d` the H2D enqueue time, `other` the remainder |
+| `Stored %d of %d requested tokens in %.3f seconds (l1_reserve %.3f ms, d2h %.3f ms, other %.3f ms), bytes=%d` | once per server store; `l1_reserve` is the L1 write reservation, `d2h` the D2H enqueue time, `other` the remainder |
 | `LMCacheServer H2D transfer took %.3f ms (bytes=%d, tokens=%d), request_id=%s` | once per successful server retrieve; summed device-stream time of its H2D transfer calls |
 | `LMCacheServer D2H transfer took %.3f ms (bytes=%d, tokens=%d), request_id=%s` | once per successful server store; summed device-stream time of its D2H transfer calls |
 | `Prefetch request completed (L1+L2): %d/%d retained keys (%d L1, %d L2) in %.1f ms (external_request_id=%s, prefetch_request_id=%d)` | once per server prefetch |
+| `Prefetch request %d stages took %.3f ms (wait %.3f ms, lookup %.3f ms, plan %.3f ms, load %.3f ms, finish %.3f ms), keys=%d, l1_hit=%d, l2_hit=%d` | once per server prefetch; splits the prefetch into admission wait, lookup, planning/reservation, L2 load wait and completion |
 
-The server retrieve `h2d` time is the time to enqueue the asynchronous
-device copies; actual device completion shows up in the engine-side
-retrieve wait.  The `LMCacheServer H2D/D2H transfer` lines measure the
+The server retrieve `h2d` and store `d2h` times are the times to enqueue
+the asynchronous device copies; actual device completion shows up in the
+engine-side retrieve wait or in the `LMCacheServer H2D/D2H transfer` lines.
+The prefetch stage line breaks one prefetch into `wait` (from submit until
+admission), `lookup` (L1 locking and L2 lookup), `plan` (planning, L1
+reservation and load-task submission), `load` (waiting for the L2 load
+tasks and L1 admission) and `finish` (publication and logging); the
+retained-key counts in the completed line split into L1 and L2 hits.  The `LMCacheServer H2D/D2H transfer` lines measure the
 device-stream time instead: a pair of `torch_dev.Event(enable_timing=True)`
 events is recorded on the worker stream around every
 `transfer_object_group` and `transfer_unfull_chunk` call, and the pairs are
@@ -221,9 +231,10 @@ calls; on CUDA it adds no stream synchronization to the request path.
 The timing events are only created when INFO logging is enabled.  The
 call-time lines are INFO and add only timestamp reads around existing
 calls.  The tool prints them as the lookup, engine RPC / retrieve wait,
-server retrieve, server H2D, server D2H and server prefetch tables (JSON
-keys `lookup`, `connector`, `server_retrieve`, `server_h2d`, `server_d2h`,
-`server_prefetch`).
+server retrieve, server store, server H2D, server D2H, server prefetch and
+server prefetch stage tables (JSON keys `lookup`, `connector`,
+`server_retrieve`, `server_store`, `server_h2d`, `server_d2h`,
+`server_prefetch`, `server_prefetch_stages`).
 
 ## Error model
 

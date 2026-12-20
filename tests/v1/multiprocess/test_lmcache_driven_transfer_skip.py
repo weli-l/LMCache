@@ -638,6 +638,54 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     assert unfull_transfers == [0, 1]
 
 
+def test_store_logs_l1_reserve_d2h_and_other_time(monkeypatch):
+    module, context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
+    clock = [0.0]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    storage_manager = module.context.storage_manager
+    original_reserve = storage_manager.reserve_write.side_effect
+
+    def timed_reserve(keys, layout):
+        clock[0] += 0.125
+        return original_reserve(keys, layout)
+
+    storage_manager.reserve_write.side_effect = timed_reserve
+    original_transfer = context.transfer_object_group.side_effect
+
+    def timed_transfer(*args, **kwargs):
+        clock[0] += 0.25
+        return original_transfer(*args, **kwargs)
+
+    context.transfer_object_group.side_effect = timed_transfer
+    messages: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Handler()
+    logger = logging.getLogger(mod.__name__)
+    original_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        _handle, ok = module.store(
+            SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+            1,
+            [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+            b"producer",
+        )
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+
+    assert ok is True
+    assert messages == [
+        "Stored 4 of 4 requested tokens in 0.750 seconds "
+        "(l1_reserve 250.000 ms, d2h 500.000 ms, other 0.000 ms), bytes=30"
+    ]
+
+
 def test_retrieve_logs_l1_read_h2d_and_other_time(monkeypatch):
     module, _read_calls, _transfer_calls = _make_module(
         monkeypatch, 2, num_chunks_in_sw=[-1]

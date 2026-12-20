@@ -23,6 +23,7 @@ _TASK_LOAD_RECORD = {
     "queue_ms": 0.5,
     "data_system_ms": 4.0,
     "lmcache_ms": 0.5,
+    "copy_ms": 0.25,
     "keys": 3,
     "bytes": 192,
 }
@@ -60,8 +61,8 @@ def test_parse_transfer_and_task_logs_and_ignore_unrelated_lines():
             "MooncakeBackend store_kvc took 4.000 ms, bytes=2000000",
             "Memcache load_kvc took 1.000 ms, bytes=0",
             "YuanrongL2Adapter load task 7 took 5.000 ms "
-            "(queue 0.500 ms, data_system 4.000 ms, lmcache 0.500 ms), "
-            "keys=3, bytes=192",
+            "(queue 0.500 ms, data_system 4.000 ms, lmcache 0.500 ms, "
+            "copy 0.250 ms), keys=3, bytes=192",
             "unrelated message",
         ]
     )
@@ -134,6 +135,7 @@ def test_task_summary_averages_queue_data_system_and_lmcache():
             "queue_ms": 0.5,
             "data_system_ms": 4.0,
             "lmcache_ms": 0.5,
+            "copy_ms": 0.25,
             "keys": 3,
             "bytes": 2000000,
         },
@@ -142,6 +144,7 @@ def test_task_summary_averages_queue_data_system_and_lmcache():
             "queue_ms": 1.5,
             "data_system_ms": 4.0,
             "lmcache_ms": 1.5,
+            "copy_ms": 0.75,
             "keys": 1,
             "bytes": 1000000,
         },
@@ -160,6 +163,7 @@ def test_task_summary_averages_queue_data_system_and_lmcache():
         "avg_queue_ms": 1.0,
         "avg_data_system_ms": 4.0,
         "avg_lmcache_ms": 1.0,
+        "avg_copy_ms": 0.5,
     }
 
 
@@ -219,6 +223,11 @@ _MP_TIMING_LINES = [
     "h2d 75.000 ms, other 25.000 ms), bytes=2000000",
     "Prefetch request completed (L1+L2): 4/5 retained keys (1 L1, 3 L2) "
     "in 12.5 ms (external_request_id=r1, prefetch_request_id=7)",
+    "Stored 256 of 256 requested tokens in 0.100 seconds "
+    "(l1_reserve 10.000 ms, d2h 60.000 ms, other 30.000 ms), bytes=1000000",
+    "Prefetch request 7 stages took 12.500 ms (wait 1.000 ms, "
+    "lookup 2.000 ms, plan 1.500 ms, load 7.000 ms, finish 1.000 ms), "
+    "keys=4, l1_hit=1, l2_hit=3",
     "LMCacheServer H2D transfer took 50.000 ms (bytes=2000000, tokens=512), "
     "request_id=r1",
     "LMCacheServer D2H transfer took 60.000 ms (bytes=1000000, tokens=256), "
@@ -259,6 +268,30 @@ def test_parse_mp_connector_and_server_transfer_lines():
                 "requested_keys": 5,
                 "l1_keys": 1,
                 "l2_keys": 3,
+            }
+        ],
+        "LMCacheServer/prefetch_stages": [
+            {
+                "elapsed_ms": 12.5,
+                "wait_ms": 1.0,
+                "lookup_ms": 2.0,
+                "plan_ms": 1.5,
+                "load_ms": 7.0,
+                "finish_ms": 1.0,
+                "keys": 4,
+                "l1_hit": 1,
+                "l2_hit": 3,
+            }
+        ],
+        "LMCacheServer/store": [
+            {
+                "elapsed_ms": 100.0,
+                "l1_reserve_ms": 10.0,
+                "d2h_ms": 60.0,
+                "other_ms": 30.0,
+                "tokens": 256,
+                "requested_tokens": 256,
+                "bytes": 1000000,
             }
         ],
         "LMCacheServer/h2d": [{"elapsed_ms": 50.0, "bytes": 2000000, "tokens": 512}],
@@ -306,13 +339,17 @@ def test_main_prints_connector_and_server_transfer_tables(tmp_path, capsys):
     assert "LMCache MP lookup timings" in out
     assert "LMCache MP engine RPC and retrieve wait timings" in out
     assert "LMCache server retrieve timings" in out
+    assert "LMCache server store timings" in out
     assert "LMCache server prefetch timings" in out
+    assert "LMCache server prefetch stage timings" in out
     assert "LMCacheMP/lookup" in out
     assert "LMCacheMP/retrieve_rpc" in out
     assert "LMCacheMP/store_rpc" in out
     assert "LMCacheMP/retrieve " in out
     assert "LMCacheServer/retrieve" in out
+    assert "LMCacheServer/store" in out
     assert "LMCacheServer/prefetch" in out
+    assert "LMCacheServer/prefetch_stages" in out
     assert "LMCache server H2D transfer timings" in out
     assert "LMCache server D2H transfer timings" in out
     assert "LMCacheServer/h2d" in out
@@ -340,9 +377,22 @@ def test_main_json_includes_connector_and_server_sections(tmp_path, capsys):
     assert retrieve["avg_h2d_ms"] == 75.0
     assert retrieve["avg_other_ms"] == 25.0
     assert retrieve["avg_tokens"] == 512.0
+    store = output["server_store"]["LMCacheServer/store"]
+    assert store["avg_l1_reserve_ms"] == 10.0
+    assert store["avg_d2h_ms"] == 60.0
+    assert store["avg_other_ms"] == 30.0
+    assert store["avg_tokens"] == 256.0
     prefetch = output["server_prefetch"]["LMCacheServer/prefetch"]
     assert prefetch["avg_keys"] == 4.0
     assert prefetch["avg_l2_keys"] == 3.0
+    stages = output["server_prefetch_stages"]["LMCacheServer/prefetch_stages"]
+    assert stages["avg_wait_ms"] == 1.0
+    assert stages["avg_lookup_ms"] == 2.0
+    assert stages["avg_plan_ms"] == 1.5
+    assert stages["avg_load_ms"] == 7.0
+    assert stages["avg_finish_ms"] == 1.0
+    assert stages["avg_l1_hit"] == 1.0
+    assert stages["avg_l2_hit"] == 3.0
     h2d = output["server_h2d"]["LMCacheServer/h2d"]
     assert h2d["avg_ms"] == 50.0
     assert h2d["avg_tokens"] == 512.0

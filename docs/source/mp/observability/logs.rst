@@ -22,7 +22,7 @@ Key log messages:
    * - Level
      - Message
    * - INFO
-     - ``Stored N tokens in X seconds``
+     - ``Stored N of M requested tokens in X seconds (l1_reserve N ms, d2h N ms, other N ms), bytes=...``
    * - INFO
      - ``Retrieved N tokens in X seconds (l1_read N ms, h2d N ms, other N ms), bytes=...``
    * - INFO
@@ -31,6 +31,8 @@ Key log messages:
      - ``LMCacheServer D2H transfer took N ms (bytes=..., tokens=...), request_id=...``
    * - INFO
      - ``Prefetch request completed (L1+L2): N/M retained keys (...) in N ms``
+   * - INFO
+     - ``Prefetch request N stages took N ms (wait N ms, lookup N ms, plan N ms, load N ms, finish N ms), keys=..., l1_hit=..., l2_hit=...``
    * - INFO
      - ``LMCacheMP lookup took N ms (hit_tokens=..., lookup_rpc ..., status_rpc ...), request_id=...``
    * - INFO

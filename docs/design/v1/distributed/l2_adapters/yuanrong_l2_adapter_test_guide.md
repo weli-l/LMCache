@@ -421,10 +421,13 @@ Yuanrong exists took 0.412 ms, keys=8
 Yuanrong load_kvc took 12.345 ms, bytes=67108864
 Yuanrong store_kvc took 13.000 ms, bytes=67108864
 YuanrongL2Adapter store task 3 took 14.100 ms (queue 0.100 ms, data_system 13.000 ms, lmcache 1.000 ms), keys=1, bytes=67108864
+YuanrongL2Adapter load task 4 took 15.200 ms (queue 0.200 ms, data_system 12.000 ms, lmcache 3.000 ms, copy 2.000 ms), keys=1, bytes=67108864
 Retrieved 512 tokens in 0.125 seconds (l1_read 25.000 ms, h2d 75.000 ms, other 25.000 ms), bytes=2000000
+Stored 256 of 256 requested tokens in 0.100 seconds (l1_reserve 10.000 ms, d2h 60.000 ms, other 30.000 ms), bytes=1000000
 LMCacheServer H2D transfer took 80.000 ms (bytes=2000000, tokens=512), request_id=...
 LMCacheServer D2H transfer took 60.000 ms (bytes=2000000, tokens=512), request_id=...
 Prefetch request completed (L1+L2): 4/5 retained keys (1 L1, 3 L2) in 12.5 ms (external_request_id=..., prefetch_request_id=...)
+Prefetch request 7 stages took 12.500 ms (wait 1.000 ms, lookup 2.000 ms, plan 1.500 ms, load 7.000 ms, finish 1.000 ms), keys=4, l1_hit=1, l2_hit=3
 ```
 
 - vLLM 日志里出现 engine 侧打点行，例如：
@@ -438,29 +441,36 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
 
 - 工具输出多张表（`--json` 时对应键名见括号）：
   - SDK 调用时延（`sdk`）：`Yuanrong/exists`、`Yuanrong/load_kvc`、`Yuanrong/store_kvc`，也会列出 Mooncake、Memcache 后端的行；
-  - adapter 任务时延（`tasks`）：带 `avg_queue_ms`、`avg_data_system_ms`、`avg_lmcache_ms` 三列；
+  - adapter 任务时延（`tasks`）：带 `avg_queue_ms`、`avg_data_system_ms`、`avg_lmcache_ms`、`avg_copy_ms` 列（`copy` 只有 load 任务有，其他任务按 0 统计）；
   - engine lookup（`lookup`）：带 `avg_hit_tokens`、`avg_lookup_rpc_ms`、`avg_status_rpc_ms`、`avg_status_calls`；
   - engine RPC 与 retrieve 等待（`connector`）：`LMCacheMP/store_rpc`、`LMCacheMP/retrieve_rpc`、`LMCacheMP/retrieve`；
   - server retrieve（`server_retrieve`）：带 `avg_l1_read_ms`、`avg_h2d_ms`、`avg_other_ms`、`avg_tokens`；
+  - server store（`server_store`）：带 `avg_l1_reserve_ms`、`avg_d2h_ms`、`avg_other_ms`、`avg_tokens`、`avg_requested_tokens`；
   - server H2D 设备拷贝（`server_h2d`）：带 `avg_ms`、`avg_tokens`、`throughput_mb_s`；
   - server D2H 设备拷贝（`server_d2h`）：带 `avg_ms`、`avg_tokens`、`throughput_mb_s`；
-  - server prefetch（`server_prefetch`）：带 `avg_keys`、`avg_requested_keys`、`avg_l1_keys`、`avg_l2_keys`。
+  - server prefetch（`server_prefetch`）：带 `avg_keys`、`avg_requested_keys`、`avg_l1_keys`、`avg_l2_keys`；
+  - server prefetch 分段（`server_prefetch_stages`）：带 `avg_wait_ms`、`avg_lookup_ms`、`avg_plan_ms`、`avg_load_ms`、`avg_finish_ms`、`avg_keys`、`avg_l1_hit`、`avg_l2_hit`。
 - 字段含义：
   - `Yuanrong <操作> took ... ms`：单次 yuanrong SDK 调用耗时，即 data-system 时延。跨节点读取时包含从持有数据的节点取回数据的时间。调用报错时这行也会输出。
   - 任务行的总耗时从提交任务算起，拆成三部分：
     - `queue`：提交后等线程池里的线程开始执行的时间；
     - `data_system`：任务里所有 SDK 调用的耗时之和；
     - `lmcache`：adapter 自己的开销（key 编码、分批、把 SDK 缓冲区拷进 L1 对象、加锁记账、通知等），等于总耗时减去前两项。
+    - load 任务额外有 `copy`：`lmcache` 里真正花在 `np.copyto` 从 SDK 只读缓冲区拷贝到 L1 对象上的时间，是 `lmcache` 的子集。
   - `LMCacheMP lookup took ...`：一次调度器 lookup 从提交到最终结果（全部 server 返回、超时或 close）的耗时；`lookup_rpc` 是所有 LOOKUP 往返之和，`status_rpc` 是所有 QUERY_PREFETCH_STATUS 往返之和，`in N calls` 是状态查询次数。
   - `LMCacheMP store/retrieve RPC took ...`：engine 侧看到的 store / retrieve RPC 往返时间。
   - `LMCacheMP retrieve finished in ...`：一次 retrieve 从提交到 worker 在 `get_finished` / `get_finished_with_lazy_offload` 里观察到完成的总等待时间。
   - server retrieve 行：`l1_read` 是读存储的时间，`h2d` 是把异步 H2D 拷贝提交下去的时间，`other` 是总耗时减去前两项；真正设备完成的等待体现在 engine 侧的 `LMCacheMP retrieve finished`。
+  - server store 行：`l1_reserve` 是 L1 write reservation 的时间，`d2h` 是把异步 D2H 拷贝提交下去的时间，`other` 是总耗时减去前两项；实际设备拷贝时间看 `LMCacheServer D2H transfer`。
+  - `Prefetch request N stages took ...`：一次 server prefetch 按生命周期拆分：`wait` 从提交到被准入调度，`lookup` 查 L1/L2，`plan` 规划、预留 L1 并提交 load 任务，`load` 等 L2 load 任务并写入 L1，`finish` 收尾发布；`l1_hit`/`l2_hit` 是保留 key 中来自 L1/L2 的数量。
   - `LMCacheServer H2D/D2H transfer took ...`：server 在设备 stream 上围绕每个 `transfer_object_group` / `transfer_unfull_chunk` 调用记录一对计时 event，等 stream 执行完后在回调里把同一操作的各对 event 耗时相加，得到纯设备 stream 上的 H2D/D2H 拷贝时间；不含 L1 读、producer event 等待和 Python 调用间隙。只在 INFO 日志开启时记录计时 event。
 - 判断方法：
   - `data_system` 占比大：时延在 yuanrong worker 或跨节点取数，需要查 worker 和网络；
-  - `lmcache` 占比大：时延在 adapter 内部，比如从 SDK 缓冲区到 L1 的拷贝；
+  - `lmcache` 占比大：时延在 adapter 内部，先看 load 任务的 `copy`：`copy` 接近 `lmcache` 时主要是从 SDK 缓冲区到 L1 的内存拷贝，否则看 key 编码、分批、锁和通知；
   - `queue` 占比大：线程池线程不够用，或者某个 SDK 调用持有 GIL 时其他线程在等；
   - engine 侧 `retrieve finished` 远大于 `retrieve RPC`：时间在 server 处理或设备等待上，再对照 server retrieve 行的 `l1_read`、`h2d` 和 `other`；
+  - prefetch 分段里 `lookup` 大：看 adapter lookup 任务的 `data_system`/`queue` 和 `Yuanrong exists`；`load` 大：看 adapter load 任务的 `data_system`/`copy` 和 `Yuanrong load_kvc`；`wait` 大：prefetch 并发准入排队；`plan`/`finish` 大：L1 预留或收尾逻辑；
+  - store 侧 `d2h` 提交耗时长或 `LMCacheServer D2H transfer` 大：分别对应 D2H 提交阻塞和设备 D2H 拷贝慢；写入 L2 的耗时另看 store 任务和 `Yuanrong store_kvc`；
   - server retrieve 行 `h2d`（CPU 提交耗时）小但 `LMCacheServer H2D transfer` 大：时间花在实际设备 H2D 拷贝完成上；
   - `LMCacheServer D2H transfer` 大：store 侧设备 D2H 拷贝慢，会拖慢后续 store/finish 回调；
   - `lookup took` 大而 `lookup_rpc`/`status_rpc` 小：时间花在等调度器调度检查或请求到达，不在 RPC 本身。

@@ -25,6 +25,7 @@ import enum
 import itertools
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -395,7 +396,9 @@ def _tags_allowed(tags: MemoryTags, allowed: frozenset[MemoryTags] | None) -> bo
 
 
 def _build_request(
-    request_id: PrefetchRequestId, spec: PrefetchTaskSpec
+    request_id: PrefetchRequestId,
+    spec: PrefetchTaskSpec,
+    submitted_at: float,
 ) -> "InFlightPrefetchRequest":
     """Create the in-flight request for ``spec`` in the lookup phase."""
     return InFlightPrefetchRequest(
@@ -405,6 +408,7 @@ def _build_request(
         lock_mode=spec.lock_mode,
         allowed_l1_memory_tags=spec.allowed_l1_memory_tags,
         allowed_l2_memory_tags=spec.allowed_l2_memory_tags,
+        submitted_at=submitted_at,
     )
 
 
@@ -491,6 +495,14 @@ class InFlightPrefetchRequest:
     # the plan trims anything; reported as found_cells at finish.
     found_cells: Bitmap2D = field(init=False)
 
+    # Stage start/end timestamps from time.perf_counter(), used by the
+    # completion latency log.
+    submitted_at: float = field(default=0.0, repr=False)
+    started_at: float = field(default=0.0, repr=False)
+    lookup_done_at: float = field(default=0.0, repr=False)
+    plan_done_at: float = field(default=0.0, repr=False)
+    finish_started_at: float = field(default=0.0, repr=False)
+
     # private fields
     _flattened_keys: list[ObjectKey] = field(init=False, repr=False)
     _max_load_bytes: int = field(init=False, repr=False)
@@ -516,6 +528,40 @@ class InFlightPrefetchRequest:
         """Return the L1 staging bytes the request needs if every cell is
         loaded from L2."""
         return self._max_load_bytes
+
+    def mark_started(self) -> None:
+        """Record that the request left the admission queue."""
+        self.started_at = time.perf_counter()
+
+    def mark_lookup_done(self) -> None:
+        """Record that the L2 lookup phase ended and planning begins."""
+        self.lookup_done_at = time.perf_counter()
+
+    def mark_plan_done(self) -> None:
+        """Record that planning and load-task submission ended."""
+        self.plan_done_at = time.perf_counter()
+
+    def mark_finish_started(self) -> None:
+        """Record that the request's completion path began."""
+        self.finish_started_at = time.perf_counter()
+
+    def stage_timings(self) -> tuple[float, float, float, float, float, float]:
+        """Return the request stage durations up to now, in milliseconds.
+
+        Returns:
+            ``(total, wait, lookup, plan, load, finish)``. ``wait`` is the
+            admission wait, ``lookup`` the L2 lookup phase, ``plan`` the
+            plan/reserve/load-submit phase, ``load`` the L2 load wait and
+            admission, and ``finish`` the completion and publication work.
+        """
+        now = time.perf_counter()
+        total_ms = max(0.0, (now - self.submitted_at) * 1000.0)
+        wait_ms = max(0.0, (self.started_at - self.submitted_at) * 1000.0)
+        lookup_ms = max(0.0, (self.lookup_done_at - self.started_at) * 1000.0)
+        plan_ms = max(0.0, (self.plan_done_at - self.lookup_done_at) * 1000.0)
+        load_ms = max(0.0, (self.finish_started_at - self.plan_done_at) * 1000.0)
+        finish_ms = max(0.0, (now - self.finish_started_at) * 1000.0)
+        return total_ms, wait_ms, lookup_ms, plan_ms, load_ms, finish_ms
 
     @property
     def phase(self) -> PrefetchPhase:
@@ -650,15 +696,19 @@ class PrefetchController(StorageControllerInterface):
 
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
-        self._pending_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
+        self._pending_queue: deque[
+            tuple[PrefetchRequestId, PrefetchTaskSpec, float]
+        ] = deque()
         # HIGH-priority requests: none of the NORMAL ones starts while one waits.
-        self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
-            deque()
-        )
+        self._high_priority_queue: deque[
+            tuple[PrefetchRequestId, PrefetchTaskSpec, float]
+        ] = deque()
 
         # Thread-safe submission queue (external -> background)
         self._submission_lock = threading.Lock()
-        self._submission_queue: list[tuple[PrefetchRequestId, PrefetchTaskSpec]] = []
+        self._submission_queue: list[
+            tuple[PrefetchRequestId, PrefetchTaskSpec, float]
+        ] = []
         self._next_request_id: PrefetchRequestId = 0
         self._submission_efd = create_event_notifier()
 
@@ -755,6 +805,7 @@ class PrefetchController(StorageControllerInterface):
             request is served from L1 on the calling thread and its result
             is queryable via query_prefetch_result once this returns.
         """
+        submitted_at = time.perf_counter()
         with self._submission_lock:
             request_id = self._next_request_id
             self._next_request_id += 1
@@ -763,14 +814,17 @@ class PrefetchController(StorageControllerInterface):
 
         allows_no_l2 = spec.allowed_l2_memory_tags == frozenset()
         if allows_no_l2 or not self._l2_adapters:
-            request = _build_request(request_id, spec)
+            request = _build_request(request_id, spec, submitted_at)
+            request.mark_started()
             self._lock_l1_keys(request)
+            request.mark_lookup_done()
             self._plan_load(request, {})
+            request.mark_plan_done()
             self._finish_request(request)
             return request_id
 
         with self._submission_lock:
-            self._submission_queue.append((request_id, spec))
+            self._submission_queue.append((request_id, spec, submitted_at))
             self._submission_efd.notify()
         return request_id
 
@@ -1227,9 +1281,9 @@ class PrefetchController(StorageControllerInterface):
             queue = self._high_priority_queue or self._pending_queue
             if not self._can_admit_new_prefetch(queue[0][1]):
                 return
-            request_id, spec = queue.popleft()
+            request_id, spec, submitted_at = queue.popleft()
             try:
-                self._start_lookup_phase(request_id, spec)
+                self._start_lookup_phase(request_id, spec, submitted_at)
             except Exception:
                 logger.exception("Failed starting prefetch request %d", request_id)
                 request = self._in_flight_requests.get(request_id)
@@ -1295,9 +1349,11 @@ class PrefetchController(StorageControllerInterface):
         self,
         request_id: PrefetchRequestId,
         spec: PrefetchTaskSpec,
+        submitted_at: float,
     ) -> None:
         """Create the in-flight prefetch request and start the lookup phase"""
-        request = _build_request(request_id, spec)
+        request = _build_request(request_id, spec, submitted_at)
+        request.mark_started()
         self._in_flight_requests[request_id] = request
         flattened_keys = request.get_flattened_keys()
         self._lock_l1_keys(request)
@@ -1318,7 +1374,9 @@ class PrefetchController(StorageControllerInterface):
             request.key_states.l1_locked_keys,
             request.fetching_policy,
         ):
+            request.mark_lookup_done()
             self._plan_load(request, {})
+            request.mark_plan_done()
             self._finish_request(request)
             self._retire_request(request)
             return
@@ -1491,6 +1549,7 @@ class PrefetchController(StorageControllerInterface):
         empty L2 plan no task is submitted and the request is ready to
         finish.
         """
+        request.mark_lookup_done()
         states = request.key_states
 
         # Step 1 and 2: plan on the lookup results and release what the plan
@@ -1562,6 +1621,7 @@ class PrefetchController(StorageControllerInterface):
 
         # Step 6: submit the load tasks to L2 adapters
         self._submit_load_tasks(request, reserved_objs)
+        request.mark_plan_done()
 
     def _submit_load_tasks(
         self,
@@ -1821,6 +1881,7 @@ class PrefetchController(StorageControllerInterface):
             Reads and writes only ``request.key_states`` and the result
             store.
         """
+        request.mark_finish_started()
         states = request.key_states
         # A failed load can leave less in L1 than was planned; the policy
         # decides what the cells that did land still serve.
@@ -1862,12 +1923,38 @@ class PrefetchController(StorageControllerInterface):
                 else {},
             ),
         )
+        hit_count = hit_cells.popcount()
+        l1_hit_count = l1_hit_cells.popcount()
+        l2_hit_count = l2_hit_cells.popcount()
         logger.debug(
             "Prefetch request %d completed: %d hit cells (%d from L1, %d from L2)",
             request.request_id,
-            hit_cells.popcount(),
-            l1_hit_cells.popcount(),
-            l2_hit_cells.popcount(),
+            hit_count,
+            l1_hit_count,
+            l2_hit_count,
+        )
+        (
+            total_ms,
+            wait_ms,
+            lookup_ms,
+            plan_ms,
+            load_ms,
+            finish_ms,
+        ) = request.stage_timings()
+        logger.info(
+            "Prefetch request %d stages took %.3f ms "
+            "(wait %.3f ms, lookup %.3f ms, plan %.3f ms, load %.3f ms, "
+            "finish %.3f ms), keys=%d, l1_hit=%d, l2_hit=%d",
+            request.request_id,
+            total_ms,
+            wait_ms,
+            lookup_ms,
+            plan_ms,
+            load_ms,
+            finish_ms,
+            len(request.get_flattened_keys()),
+            l1_hit_count,
+            l2_hit_count,
         )
 
     def _publish_result(

@@ -162,13 +162,14 @@ def _split_batch(sizes: Sequence[int]) -> Iterator[tuple[int, int]]:
 
 
 class _TaskTimer:
-    """Measures one adapter task in three parts.
+    """Measures one adapter task in four parts.
 
     The total runs from the ``submit_*_task`` call until the result is
     recorded.  It splits into the time the task waited in the executor queue
     (``queue``), the time of the SDK calls the task made (``data_system``),
     and the rest: key encoding, batch splitting, copies into the L1 objects
-    and bookkeeping (``lmcache``).
+    and bookkeeping (``lmcache``).  On a load, ``copy`` is the part of
+    ``lmcache`` spent copying the SDK buffers into the L1 objects.
     """
 
     def __init__(self, submitted_at: float) -> None:
@@ -181,6 +182,7 @@ class _TaskTimer:
         self._submitted_at = submitted_at
         self._started_at = submitted_at
         self._data_system_seconds = 0.0
+        self._copy_seconds = 0.0
 
     def start(self) -> None:
         """Record the moment a worker thread starts the task."""
@@ -194,17 +196,26 @@ class _TaskTimer:
         """
         self._data_system_seconds += seconds
 
-    def summary(self) -> tuple[float, float, float, float]:
+    def add_copy(self, seconds: float) -> None:
+        """Add the duration of one copy into an L1 object.
+
+        Args:
+            seconds: Elapsed time of the copy.
+        """
+        self._copy_seconds += seconds
+
+    def summary(self) -> tuple[float, float, float, float, float]:
         """Return the times elapsed up to this call, in milliseconds.
 
         Returns:
-            ``(total_ms, queue_ms, data_system_ms, lmcache_ms)``.
+            ``(total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms)``.
         """
         total_ms = (time.perf_counter() - self._submitted_at) * 1000.0
         queue_ms = (self._started_at - self._submitted_at) * 1000.0
         data_system_ms = self._data_system_seconds * 1000.0
         lmcache_ms = max(0.0, total_ms - queue_ms - data_system_ms)
-        return total_ms, queue_ms, data_system_ms, lmcache_ms
+        copy_ms = self._copy_seconds * 1000.0
+        return total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms
 
 
 class YuanrongL2AdapterConfig(L2AdapterConfigBase):
@@ -584,7 +595,7 @@ class YuanrongL2Adapter(L2AdapterInterface):
             if not success:
                 self._failed_task_count += 1
         self._notify_keys_stored(new_keys, new_sizes)
-        total_ms, queue_ms, data_system_ms, lmcache_ms = timer.summary()
+        total_ms, queue_ms, data_system_ms, lmcache_ms, _copy_ms = timer.summary()
         logger.info(
             "YuanrongL2Adapter store task %d took %.3f ms "
             "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), "
@@ -678,7 +689,7 @@ class YuanrongL2Adapter(L2AdapterInterface):
             if failed:
                 self._failed_task_count += 1
         self._notify_keys_accessed(accessed)
-        total_ms, queue_ms, data_system_ms, lmcache_ms = timer.summary()
+        total_ms, queue_ms, data_system_ms, lmcache_ms, _copy_ms = timer.summary()
         logger.info(
             "YuanrongL2Adapter lookup task %d took %.3f ms "
             "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), keys=%d",
@@ -791,10 +802,14 @@ class YuanrongL2Adapter(L2AdapterInterface):
                     # np.copyto releases the GIL during the copy, unlike a
                     # memoryview slice assignment, so other server threads
                     # keep running while large objects are copied.
-                    np.copyto(
-                        destination_arrays[index],
-                        np.frombuffer(value.cast("B"), dtype=np.uint8),
-                    )
+                    copy_start = time.perf_counter()
+                    try:
+                        np.copyto(
+                            destination_arrays[index],
+                            np.frombuffer(value.cast("B"), dtype=np.uint8),
+                        )
+                    finally:
+                        timer.add_copy(time.perf_counter() - copy_start)
                     bitmap.set(index)
         except Exception:
             logger.exception("YuanrongL2Adapter load task %d failed", task_id)
@@ -804,16 +819,17 @@ class YuanrongL2Adapter(L2AdapterInterface):
             self._completed_load_tasks[task_id] = bitmap
             if failed:
                 self._failed_task_count += 1
-        total_ms, queue_ms, data_system_ms, lmcache_ms = timer.summary()
+        total_ms, queue_ms, data_system_ms, lmcache_ms, copy_ms = timer.summary()
         logger.info(
             "YuanrongL2Adapter load task %d took %.3f ms "
-            "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms), "
-            "keys=%d, bytes=%d",
+            "(queue %.3f ms, data_system %.3f ms, lmcache %.3f ms, "
+            "copy %.3f ms), keys=%d, bytes=%d",
             task_id,
             total_ms,
             queue_ms,
             data_system_ms,
             lmcache_ms,
+            copy_ms,
             len(keys),
             sum(sizes),
         )
