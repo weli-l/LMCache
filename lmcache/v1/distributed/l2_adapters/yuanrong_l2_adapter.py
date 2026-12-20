@@ -12,8 +12,9 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING
+import ctypes
 import threading
 import time
 
@@ -57,6 +58,10 @@ logger = init_logger(__name__)
 # thread releases the GIL between two calls.
 _MAX_KEYS_PER_REQUEST = 1000
 _MAX_BYTES_PER_REQUEST = 32 * 1024 * 1024
+
+# Smallest piece of a parallel load copy. Smaller copies share one job so
+# tiny objects do not create one future each.
+_MIN_COPY_CHUNK_BYTES = 1024 * 1024
 
 
 def _parse_worker_addr(worker_addr: object) -> tuple[str, int]:
@@ -161,6 +166,64 @@ def _split_batch(sizes: Sequence[int]) -> Iterator[tuple[int, int]]:
         yield start, len(sizes)
 
 
+def _plan_copy_jobs(
+    copies: Sequence[tuple[int, int, int]], workers: int
+) -> list[list[tuple[int, int, int]]]:
+    """Split byte copies into balanced jobs for ``workers`` copy threads.
+
+    Each copy is cut into pieces of about ``total_bytes / (2 * workers)``
+    bytes, with a floor of ``_MIN_COPY_CHUNK_BYTES``, and the pieces are
+    packed into jobs of at most that size.  Splitting a large object lets
+    several threads copy it, while packing small objects avoids one future
+    per object.
+
+    Args:
+        copies: ``(dst_ptr, src_ptr, nbytes)`` for each contiguous copy.
+        workers: Number of copy worker threads.
+
+    Returns:
+        One list of ``(dst_ptr, src_ptr, nbytes)`` pieces per job. Empty
+        when every copy has length 0.
+    """
+    total_bytes = sum(nbytes for _, _, nbytes in copies)
+    if total_bytes == 0:
+        return []
+    chunk_bytes = max(
+        _MIN_COPY_CHUNK_BYTES,
+        (total_bytes + 2 * workers - 1) // (2 * workers),
+    )
+    jobs: list[list[tuple[int, int, int]]] = []
+    current: list[tuple[int, int, int]] = []
+    current_bytes = 0
+    for dst_ptr, src_ptr, nbytes in copies:
+        offset = 0
+        while offset < nbytes:
+            piece_bytes = min(chunk_bytes, nbytes - offset)
+            if current and current_bytes + piece_bytes > chunk_bytes:
+                jobs.append(current)
+                current = []
+                current_bytes = 0
+            current.append((dst_ptr + offset, src_ptr + offset, piece_bytes))
+            current_bytes += piece_bytes
+            offset += piece_bytes
+    if current:
+        jobs.append(current)
+    return jobs
+
+
+def _copy_segments(segments: Sequence[tuple[int, int, int]]) -> None:
+    """Copy byte ranges with ``ctypes.memmove``.
+
+    Runs on a copy worker. ``ctypes.memmove`` releases the GIL, so copy
+    jobs of one task or of several tasks run in parallel.
+
+    Args:
+        segments: ``(dst_ptr, src_ptr, nbytes)`` byte ranges to copy.
+    """
+    for dst_ptr, src_ptr, nbytes in segments:
+        ctypes.memmove(dst_ptr, src_ptr, nbytes)
+
+
 class _TaskTimer:
     """Measures one adapter task in four parts.
 
@@ -169,7 +232,8 @@ class _TaskTimer:
     (``queue``), the time of the SDK calls the task made (``data_system``),
     and the rest: key encoding, batch splitting, copies into the L1 objects
     and bookkeeping (``lmcache``).  On a load, ``copy`` is the part of
-    ``lmcache`` spent copying the SDK buffers into the L1 objects.
+    ``lmcache`` spent copying the SDK buffers into the L1 objects; it is the
+    wall-clock time of each SDK batch's parallel copy phase.
     """
 
     def __init__(self, submitted_at: float) -> None:
@@ -197,10 +261,10 @@ class _TaskTimer:
         self._data_system_seconds += seconds
 
     def add_copy(self, seconds: float) -> None:
-        """Add the duration of one copy into an L1 object.
+        """Add the duration of one batch's copy phase into L1 objects.
 
         Args:
-            seconds: Elapsed time of the copy.
+            seconds: Elapsed wall-clock time of the copy phase.
         """
         self._copy_seconds += seconds
 
@@ -226,6 +290,7 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
     - ``connect_timeout_ms``: connection timeout of the SDK client.
     - ``request_timeout_ms``: timeout of one SDK call.
     - ``num_workers``: worker threads for blocking SDK calls.
+    - ``copy_workers``: threads that copy loaded buffers into L1 objects.
     - ``max_capacity_gb``: capacity used by inherited L2 usage accounting.
     """
 
@@ -235,12 +300,14 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
         connect_timeout_ms: int = 9000,
         request_timeout_ms: int = 0,
         num_workers: int = 4,
+        copy_workers: int = 4,
         max_capacity_gb: float = 0.0,
     ) -> None:
         self.worker_addr = worker_addr
         self.connect_timeout_ms = connect_timeout_ms
         self.request_timeout_ms = request_timeout_ms
         self.num_workers = num_workers
+        self.copy_workers = copy_workers
         self.max_capacity_gb = max_capacity_gb
 
     @classmethod
@@ -263,6 +330,7 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
             connect_timeout_ms=_integer_field(d, "connect_timeout_ms", 9000, 1),
             request_timeout_ms=_integer_field(d, "request_timeout_ms", 0, 0),
             num_workers=cls._validate_num_workers(d.get("num_workers", 4)),
+            copy_workers=_integer_field(d, "copy_workers", 4, 1),
             max_capacity_gb=_non_negative_number_field(d, "max_capacity_gb", 0.0),
         )
         cfg.eviction_config = cls._parse_eviction_config(d)
@@ -281,6 +349,8 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
             "(default 0: use connect_timeout_ms)\n"
             "- num_workers (int): worker threads for blocking SDK calls "
             "(default 4)\n"
+            "- copy_workers (int): threads that copy loaded buffers into L1 "
+            "objects (default 4)\n"
             "- max_capacity_gb (float): capacity for get_usage (default 0 = disabled)\n"
             "- eviction (dict): optional, see L2AdapterConfigBase"
         )
@@ -338,6 +408,11 @@ class YuanrongL2Adapter(L2AdapterInterface):
         self._executor = ThreadPoolExecutor(
             max_workers=config.num_workers,
             thread_name_prefix="yuanrong-l2",
+        )
+        self._copy_workers = config.copy_workers
+        self._copy_executor = ThreadPoolExecutor(
+            max_workers=config.copy_workers,
+            thread_name_prefix="yuanrong-l2-copy",
         )
 
         logger.info(
@@ -493,6 +568,9 @@ class YuanrongL2Adapter(L2AdapterInterface):
             self._closed = True
         # A running task signals its event fd, so the fds stay open until it ends.
         self._executor.shutdown(wait=True, cancel_futures=True)
+        # Running load tasks have already waited for their copy jobs, so no
+        # copy job can still touch an L1 buffer.
+        self._copy_executor.shutdown(wait=True)
         self._store_efd.close()
         self._lookup_efd.close()
         self._load_efd.close()
@@ -758,10 +836,6 @@ class YuanrongL2Adapter(L2AdapterInterface):
         try:
             names = [object_key_to_yuanrong_key(key) for key in keys]
             destinations = [memoryview(obj.byte_array).cast("B") for obj in objects]
-            destination_arrays = [
-                np.frombuffer(destination, dtype=np.uint8)
-                for destination in destinations
-            ]
             sizes = [len(dst) for dst in destinations]
             for start, end in _split_batch(sizes):
                 call_bytes = sum(sizes[start:end])
@@ -786,6 +860,9 @@ class YuanrongL2Adapter(L2AdapterInterface):
                     )
                     failed = True
                     continue
+
+                copies: list[tuple[int, int, int]] = []
+                copied_indices: list[int] = []
                 for index, value in enumerate(values, start=start):
                     if value is None:
                         continue
@@ -799,18 +876,32 @@ class YuanrongL2Adapter(L2AdapterInterface):
                             len(destinations[index]),
                         )
                         continue
-                    # np.copyto releases the GIL during the copy, unlike a
-                    # memoryview slice assignment, so other server threads
-                    # keep running while large objects are copied.
+                    # A read-only memoryview cannot be passed to
+                    # ctypes.from_buffer; numpy only extracts the address of
+                    # the SDK buffer for ctypes.memmove.
+                    source = value.cast("B")
+                    source_ptr = int(np.frombuffer(source, dtype=np.uint8).ctypes.data)
+                    copies.append((objects[index].data_ptr, source_ptr, sizes[index]))
+                    copied_indices.append(index)
+
+                if copies:
                     copy_start = time.perf_counter()
                     try:
-                        np.copyto(
-                            destination_arrays[index],
-                            np.frombuffer(value.cast("B"), dtype=np.uint8),
-                        )
+                        jobs = _plan_copy_jobs(copies, self._copy_workers)
+                        if jobs:
+                            futures = [
+                                self._copy_executor.submit(_copy_segments, job)
+                                for job in jobs
+                            ]
+                            # Wait for every job before raising so no copy
+                            # still writes into the L1 buffers on failure.
+                            wait(futures)
+                            for future in futures:
+                                future.result()
                     finally:
                         timer.add_copy(time.perf_counter() - copy_start)
-                    bitmap.set(index)
+                    for index in copied_indices:
+                        bitmap.set(index)
         except Exception:
             logger.exception("YuanrongL2Adapter load task %d failed", task_id)
             failed = True

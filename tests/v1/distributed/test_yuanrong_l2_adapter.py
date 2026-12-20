@@ -667,6 +667,25 @@ class TestStoreLookupLoad:
         assert max(payloads) <= _MAX_BYTES_PER_CALL
         assert len(fake_client.values) == 20
 
+    def test_load_of_large_objects_copies_all_bytes(
+        self, adapter: YuanrongL2Adapter
+    ) -> None:
+        keys = [create_object_key(i) for i in range(3)]
+        values = [float(i + 1) for i in range(3)]
+        store(
+            adapter,
+            keys,
+            [create_memory_obj(size=_MIB, fill_value=v) for v in values],
+            timeout=30.0,
+        )
+        targets = [create_memory_obj(size=_MIB, fill_value=0.0) for _ in keys]
+
+        bm = load(adapter, keys, targets, timeout=30.0)
+
+        assert bm is not None and all(bm.test(i) for i in range(len(keys)))
+        for obj, value in zip(targets, values, strict=True):
+            assert torch.allclose(float_values(obj), torch.full((_MIB,), value))
+
     def test_an_object_larger_than_the_budget_is_stored_alone(
         self, adapter: YuanrongL2Adapter, fake_client: _FakeKVClient
     ) -> None:
@@ -709,6 +728,22 @@ class TestLatencyStats:
             "YuanrongL2Adapter load task 2 took 6.000 ms "
             "(queue 1.000 ms, data_system 1.000 ms, lmcache 4.000 ms, "
             "copy 1.000 ms), keys=1, bytes=64"
+        ) in adapter_logs
+
+    def test_a_batch_copy_is_logged_as_one_phase(
+        self,
+        adapter: YuanrongL2Adapter,
+        step_clock: _StepClock,
+        adapter_logs: list[str],
+    ) -> None:
+        keys = [create_object_key(1), create_object_key(2)]
+        store(adapter, keys, [create_memory_obj() for _ in keys])
+        load(adapter, keys, [create_memory_obj(fill_value=0.0) for _ in keys])
+
+        assert (
+            "YuanrongL2Adapter load task 1 took 6.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 4.000 ms, "
+            "copy 1.000 ms), keys=2, bytes=128"
         ) in adapter_logs
 
     def test_a_task_split_across_calls_logs_each_call(
@@ -950,6 +985,7 @@ class TestConfig:
         assert cfg.connect_timeout_ms == 9000
         assert cfg.request_timeout_ms == 0
         assert cfg.num_workers == 4
+        assert cfg.copy_workers == 4
         assert cfg.max_capacity_gb == 0.0
 
     def test_from_dict_parses_all_fields(self) -> None:
@@ -960,6 +996,7 @@ class TestConfig:
                 "connect_timeout_ms": 5000,
                 "request_timeout_ms": 1000,
                 "num_workers": 8,
+                "copy_workers": 6,
                 "max_capacity_gb": 2.5,
             }
         )
@@ -967,6 +1004,7 @@ class TestConfig:
         assert cfg.connect_timeout_ms == 5000
         assert cfg.request_timeout_ms == 1000
         assert cfg.num_workers == 8
+        assert cfg.copy_workers == 6
         assert cfg.max_capacity_gb == 2.5
 
     @pytest.mark.parametrize(
@@ -984,6 +1022,8 @@ class TestConfig:
             ("request_timeout_ms", 1.5),
             ("num_workers", 0),
             ("num_workers", 2.0),
+            ("copy_workers", 0),
+            ("copy_workers", 2.0),
             ("max_capacity_gb", -1),
             ("max_capacity_gb", "1"),
         ],
@@ -998,6 +1038,7 @@ class TestConfig:
             "connect_timeout_ms",
             "request_timeout_ms",
             "num_workers",
+            "copy_workers",
             "max_capacity_gb",
         ):
             assert field in YuanrongL2AdapterConfig.help()

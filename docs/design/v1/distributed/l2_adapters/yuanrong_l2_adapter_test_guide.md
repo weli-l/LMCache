@@ -456,7 +456,7 @@ LMCacheMP retrieve finished in 40.000 ms, request_id=...
     - `queue`：提交后等线程池里的线程开始执行的时间；
     - `data_system`：任务里所有 SDK 调用的耗时之和；
     - `lmcache`：adapter 自己的开销（key 编码、分批、把 SDK 缓冲区拷进 L1 对象、加锁记账、通知等），等于总耗时减去前两项。
-    - load 任务额外有 `copy`：`lmcache` 里真正花在 `np.copyto` 从 SDK 只读缓冲区拷贝到 L1 对象上的时间，是 `lmcache` 的子集。
+    - load 任务额外有 `copy`：`lmcache` 里每个 SDK 批次用并行 `ctypes.memmove` 从 SDK 只读缓冲区拷贝到 L1 对象上的实际耗时，是 `lmcache` 的子集。并行线程数由 `copy_workers` 配置（默认 4）；批次内会把拷贝切成多个任务同时执行。
   - `LMCacheMP lookup took ...`：一次调度器 lookup 从提交到最终结果（全部 server 返回、超时或 close）的耗时；`lookup_rpc` 是所有 LOOKUP 往返之和，`status_rpc` 是所有 QUERY_PREFETCH_STATUS 往返之和，`in N calls` 是状态查询次数。
   - `LMCacheMP store/retrieve RPC took ...`：engine 侧看到的 store / retrieve RPC 往返时间。
   - `LMCacheMP retrieve finished in ...`：一次 retrieve 从提交到 worker 在 `get_finished` / `get_finished_with_lazy_offload` 里观察到完成的总等待时间。

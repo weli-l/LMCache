@@ -56,7 +56,7 @@ imports cleanly without the SDK.
 |---|---|---|
 | `submit_store_task` | `mset(keys, vals, NONE_L2_CACHE_EVICT, 0, NONE)` | values are byte memoryviews of the L1 objects; no intermediate copy |
 | `submit_lookup_and_lock_task` | `exist(keys)` | the lock is a local reference count |
-| `submit_load_task` | `get_read_only_buffers(keys)`, then `immutable_data()` on each buffer | copied into the L1 object after a size check |
+| `submit_load_task` | `get_read_only_buffers(keys)`, then `immutable_data()` on each buffer | copied into the L1 object after a size check, in parallel chunks across `copy_workers` threads |
 | `submit_unlock` | none | decrements the local reference count |
 | `delete` | `delete(keys)` | skips locally locked keys |
 
@@ -125,6 +125,10 @@ StoreController thread                yuanrong-l2 worker thread
 
 - A `ThreadPoolExecutor` with `num_workers` threads runs the blocking
   SDK calls, so the controller threads never wait for the worker.
+- A second `ThreadPoolExecutor` with `copy_workers` threads copies loaded
+  buffers into the L1 objects. Each SDK batch is split into balanced
+  `ctypes.memmove` jobs; because `memmove` releases the GIL, chunks of one
+  object and batches of different load tasks copy in parallel.
 - `_lock` protects the task-id counter, the three result maps, the
   lock reference counts, the key-size table and the closed flag. SDK
   calls and listener callbacks never run under `_lock`.
@@ -157,6 +161,13 @@ The split also lets the worker threads interleave: the calls of a small
 lookup task run between two calls of a large store task, so the lookup
 waits for at most one call instead of the whole store.
 
+Load copies do not hold the GIL. After each SDK read batch, the adapter
+splits the batch's valid values into byte ranges of about
+`total_bytes / (2 * copy_workers)` (at least 1 MiB), packs them into
+jobs and waits for the copy workers to finish that batch before the next
+SDK call. This keeps only one SDK batch's buffers alive per load task
+and bounds the copy phase to a single parallel step.
+
 A call that waits for the worker is bounded by `request_timeout_ms`
 (9000 ms by default). Lower it when the server must stay responsive
 while a worker is unreachable.
@@ -188,10 +199,11 @@ total:
 - `data_system`: the sum of the SDK call times of the task.
 - `lmcache`: the rest of the task: key encoding, batch splitting, copies
   from the SDK buffers into the L1 objects, lock bookkeeping and listener
-  notifications.  For a load task the line also carries `copy`: the part
-  of `lmcache` spent in `np.copyto` from the SDK read-only buffers into
-  the L1 objects.  The rest of `lmcache` is key encoding, batch splitting,
-  lock bookkeeping and listener notifications.
+  notifications.  For a load task the line also carries `copy`: the
+  wall-clock time of the parallel copy phase that moves each SDK read
+  batch's buffers into the L1 objects with `ctypes.memmove`.  It is a
+  subset of `lmcache`; the rest of `lmcache` is key encoding, batch
+  splitting, lock bookkeeping and listener notifications.
 
 `python -m lmcache.tools.yuanrong_latency_stats <log files or ->` parses
 both kinds of lines and prints per-operation count, average, percentiles
@@ -305,6 +317,7 @@ object when two instances with different layouts share a pool.
 | `connect_timeout_ms` | `9000` | Connection timeout passed to `KVClient`. Also the request timeout when `request_timeout_ms` is `0`. |
 | `request_timeout_ms` | `0` | Timeout of one SDK call. `0` makes the SDK use `connect_timeout_ms`. |
 | `num_workers` | `4` | Threads that run SDK calls. |
+| `copy_workers` | `4` | Threads that copy loaded buffers into L1 objects. |
 | `max_capacity_gb` | `0` | Capacity for `get_usage()`; `0` disables usage-based eviction. |
 | `shared` | `false` | Set `true` when several instances use the same pool, so the coordinator reports the pool as shared. |
 | `eviction` | unset | Common L2 eviction block; see `overall.md`. |

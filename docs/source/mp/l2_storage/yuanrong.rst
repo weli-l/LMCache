@@ -58,6 +58,10 @@ variables.
   ``0`` makes the SDK use ``connect_timeout_ms``.
 - ``num_workers`` (int, default ``4``): Number of worker threads that run
   SDK calls.
+- ``copy_workers`` (int, default ``4``): Number of threads that copy loaded
+  objects from yuanrong buffers into L1 buffers.  A load splits each SDK
+  read batch into parallel chunks, so raising this can shorten the copy
+  phase on servers with spare CPU and memory bandwidth.
 - ``max_capacity_gb`` (float, default ``0.0``): Aggregate capacity used by
   ``get_usage()``.  A value of ``0`` disables usage-based eviction.
 - ``shared`` (bool, default ``false``): Set ``true`` when several
@@ -87,6 +91,10 @@ when vLLM starts the LMCache server itself.
   example because the worker evicted it after the lookup. An object whose
   byte size differs from the L1 buffer is not copied; the adapter logs the
   size mismatch and reports a miss.
+- Loaded buffers are copied into L1 in parallel chunks by ``copy_workers``
+  threads using GIL-releasing ``ctypes.memmove`` calls.  Only one SDK read
+  batch (at most 32 MiB, or one larger object) is held per load task at a
+  time.
 - ``GET /status`` lists the adapter under ``storage_manager.l2_adapters``
   with its ``worker_addr``, ``stored_object_count`` and
   ``failed_task_count``. The last counter never resets; a value that grows
@@ -102,8 +110,8 @@ bytes=67108864`` and ``YuanrongL2Adapter store task 3 took 13.000 ms
 bytes=67108864``.  ``queue`` is the wait for a worker thread,
 ``data_system`` the sum of the SDK calls of the task, and ``lmcache`` the
 rest of the task; the three add up to the total.  A load task line also
-has a ``copy`` field, the part of ``lmcache`` spent copying from the SDK
-buffers into the L1 objects.  Summarize the lines
+has a ``copy`` field, the wall-clock time of each SDK batch's parallel
+copy phase from the SDK buffers into the L1 objects.  Summarize the lines
 with:
 
 .. code-block:: bash
