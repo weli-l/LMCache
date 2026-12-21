@@ -27,6 +27,7 @@ from lmcache.v1.common.utils import (
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.devices.npu.device_ops import register_npu_stream
 
 if TYPE_CHECKING:
     # First Party
@@ -361,6 +362,7 @@ class NpuCacheContext(BaseCacheContext):
             max_batch_size=4,
         )
         self.stream_ = torch_dev.Stream(device=self.device_)
+        register_npu_stream(self.stream_)
         self.host_callback_stream_ = _NpuHostCallbackStream(self.stream_)
 
         logger.debug(

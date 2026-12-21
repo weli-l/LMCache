@@ -16,9 +16,14 @@ address space.
 from __future__ import annotations
 
 # Standard
-from typing import ClassVar
+from collections import deque
+from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import ClassVar, Protocol
 import ctypes
 import math
+import threading
+import weakref
 
 # Third Party
 import torch
@@ -27,6 +32,96 @@ import torch
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.device_ops import DeviceOps
 import lmcache.lmcache_native as lmcache_native
+
+
+class _StreamEvent(Protocol):
+    """Minimal event contract needed by the completion and event recorders."""
+
+    def query(self) -> bool:
+        """Return whether the recorded stream work has completed."""
+
+
+_stream_registry_lock = threading.Lock()
+_stream_registry: weakref.WeakValueDictionary[int, object] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def register_npu_stream(stream: object) -> None:
+    """Register an NPU stream so recorders can resolve its raw pointer.
+
+    ``record_completion_on_stream`` and ``record_event_on_stream`` receive a
+    raw ``aclrtStream`` pointer. Registering the owning torch stream lets the
+    recorder create a ``torch.npu.Event`` and record it on that stream without
+    blocking the calling thread.
+
+    Args:
+        stream: Torch NPU stream exposing its raw pointer as ``npu_stream``.
+
+    Raises:
+        RuntimeError: If the stream does not expose a raw pointer.
+    """
+    pointer = getattr(stream, "npu_stream", None)
+    if pointer is None:
+        raise RuntimeError("NPU stream does not expose a stream pointer")
+    with _stream_registry_lock:
+        _stream_registry[int(pointer)] = stream
+
+
+def unregister_npu_stream(stream_ptr: int) -> None:
+    """Remove a stream previously registered with :func:`register_npu_stream`.
+
+    Args:
+        stream_ptr: Raw ``aclrtStream`` pointer used as the registry key.
+    """
+    with _stream_registry_lock:
+        _stream_registry.pop(stream_ptr, None)
+
+
+def _lookup_npu_stream(stream_ptr: int) -> object | None:
+    """Return the registered torch stream for ``stream_ptr``, if any."""
+    with _stream_registry_lock:
+        return _stream_registry.get(stream_ptr)
+
+
+def _record_npu_stream_event(stream: object) -> _StreamEvent | None:
+    """Create and record a ``torch.npu.Event`` on ``stream``.
+
+    Args:
+        stream: Torch NPU stream to record the event on.
+
+    Returns:
+        The recorded event, or ``None`` when the torch_npu event API is
+        unavailable and the caller must fall back to synchronizing the stream.
+    """
+    torch_npu = getattr(torch, "npu", None)
+    if torch_npu is None:
+        return None
+    event_cls = getattr(torch_npu, "Event", None)
+    if event_cls is None:
+        return None
+    device = getattr(stream, "device", None)
+    context = torch_npu.device(device) if device is not None else nullcontext()
+    with context:
+        event = event_cls()
+        event.record(stream)
+    return event
+
+
+def _is_npu_stream_event_complete(event: _StreamEvent, device: object | None) -> bool:
+    """Return whether a recorded NPU event has completed.
+
+    Args:
+        event: Event returned by :func:`_record_npu_stream_event`.
+        device: Device that owns the event, or ``None`` when the stream did not
+            expose one.
+    """
+    torch_npu = getattr(torch, "npu", None)
+    if torch_npu is None:
+        raise RuntimeError("torch_npu is unavailable; cannot query stream event")
+    context = torch_npu.device(device) if device is not None else nullcontext()
+    with context:
+        return bool(event.query())
 
 
 def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
@@ -64,8 +159,34 @@ def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
         )
 
 
+@dataclass
+class _PendingCompletion:
+    event: _StreamEvent
+    device: object | None
+    kind: str
+    payload: bytes
+
+
+@dataclass
+class _PendingEvent:
+    event: _StreamEvent
+    device: object | None
+    event_type_name: str
+    session_id: str
+    str_metadata: dict[str, str]
+    int_metadata: dict[str, int]
+
+
+_PendingRecord = _PendingCompletion | _PendingEvent
+
+
 class NpuDeviceOps(DeviceOps):
     device_type: ClassVar[str] = "npu"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_lock = threading.Lock()
+        self._pending_by_stream: dict[int, deque[_PendingRecord]] = {}
 
     def ensure_native(self) -> None:
         if self._native_bound:
@@ -87,14 +208,13 @@ class NpuDeviceOps(DeviceOps):
         kind: str,
         payload: bytes,
     ) -> None:
-        """Publish a completion only after prior NPU stream work finishes.
+        """Publish a completion once prior NPU stream work finishes.
 
-        torch_npu does not expose the CUDA host-callback primitive used by
-        LMCache's native completion recorder. Synchronizing here preserves
-        the storage ownership contract until the plugin ships an async
-        callback backend; the plugin's ``lmcache_ascend.ops`` surface
-        filters torch-fallback re-exports, so either a genuine native
-        binding or this override serves -- never the fallback.
+        For a registered torch stream, records a ``torch.npu.Event`` and
+        queues the completion for :meth:`drain_recorded_completions`, so the
+        caller never waits for the stream. Falls back to synchronizing the
+        stream when the stream is unregistered or the torch_npu event API is
+        unavailable.
 
         Args:
             stream_ptr: Raw NPU stream pointer from the generic recorder path.
@@ -102,8 +222,27 @@ class NpuDeviceOps(DeviceOps):
             payload: Encoded completion payload.
 
         Raises:
-            RuntimeError: If the NPU stream cannot be synchronized.
+            TypeError: If ``stream_ptr`` is not an int.
+            RuntimeError: If recording the NPU event fails, or if stream
+                synchronization fails on the fallback path.
         """
+        if not isinstance(stream_ptr, int):
+            raise TypeError("NPU stream pointer must be an int")
+        with self._pending_lock:
+            stream = _lookup_npu_stream(stream_ptr)
+            if stream is not None:
+                event = _record_npu_stream_event(stream)
+                if event is not None:
+                    pending = self._pending_by_stream.setdefault(stream_ptr, deque())
+                    pending.append(
+                        _PendingCompletion(
+                            event=event,
+                            device=getattr(stream, "device", None),
+                            kind=kind,
+                            payload=payload,
+                        )
+                    )
+                    return
         _synchronize_npu_stream_pointer(stream_ptr)
         super().record_completion_on_stream(0, kind, payload)
 
@@ -115,7 +254,13 @@ class NpuDeviceOps(DeviceOps):
         str_metadata: dict[str, str],
         int_metadata: dict[str, int],
     ) -> None:
-        """Record an event only after prior NPU stream work finishes.
+        """Record an event once prior NPU stream work finishes.
+
+        For a registered torch stream, records a ``torch.npu.Event`` and
+        queues the event for :meth:`drain_recorded_events`, so the caller
+        never waits for the stream. Falls back to synchronizing the stream
+        when the stream is unregistered or the torch_npu event API is
+        unavailable.
 
         Args:
             stream_ptr: Raw NPU stream pointer from the generic recorder path.
@@ -125,8 +270,29 @@ class NpuDeviceOps(DeviceOps):
             int_metadata: Integer-valued event metadata.
 
         Raises:
-            RuntimeError: If the NPU stream cannot be synchronized.
+            TypeError: If ``stream_ptr`` is not an int.
+            RuntimeError: If recording the NPU event fails, or if stream
+                synchronization fails on the fallback path.
         """
+        if not isinstance(stream_ptr, int):
+            raise TypeError("NPU stream pointer must be an int")
+        with self._pending_lock:
+            stream = _lookup_npu_stream(stream_ptr)
+            if stream is not None:
+                event = _record_npu_stream_event(stream)
+                if event is not None:
+                    pending = self._pending_by_stream.setdefault(stream_ptr, deque())
+                    pending.append(
+                        _PendingEvent(
+                            event=event,
+                            device=getattr(stream, "device", None),
+                            event_type_name=event_type_name,
+                            session_id=session_id,
+                            str_metadata=dict(str_metadata),
+                            int_metadata=dict(int_metadata),
+                        )
+                    )
+                    return
         _synchronize_npu_stream_pointer(stream_ptr)
         super().record_event_on_stream(
             0,
@@ -135,6 +301,26 @@ class NpuDeviceOps(DeviceOps):
             str_metadata,
             int_metadata,
         )
+
+    def drain_recorded_completions(self) -> list[tuple[str, bytes]]:
+        """Return completions whose recorded NPU stream events have finished.
+
+        Returns:
+            List of ``(kind, payload)`` pairs in per-stream completion order.
+        """
+        self._promote_ready_records()
+        return super().drain_recorded_completions()
+
+    def drain_recorded_events(
+        self,
+    ) -> list[tuple[str, str, float, dict[str, str], dict[str, int]]]:
+        """Return events whose recorded NPU stream events have finished.
+
+        Returns:
+            List of event tuples in per-stream completion order.
+        """
+        self._promote_ready_records()
+        return super().drain_recorded_events()
 
     def tensor_from_ptr(
         self,
@@ -241,3 +427,44 @@ class NpuDeviceOps(DeviceOps):
             host_view.copy_(dev_view, non_blocking=True)
         else:
             dev_view.copy_(host_view, non_blocking=True)
+
+    def _promote_ready_records(self) -> None:
+        """Move records with completed stream events to the fallback buffers."""
+        ready_completions: list[tuple[str, bytes]] = []
+        ready_events: list[tuple[str, str, dict[str, str], dict[str, int]]] = []
+        with self._pending_lock:
+            for stream_ptr in list(self._pending_by_stream):
+                pending = self._pending_by_stream[stream_ptr]
+                while pending:
+                    record = pending[0]
+                    if not _is_npu_stream_event_complete(record.event, record.device):
+                        break
+                    pending.popleft()
+                    if isinstance(record, _PendingCompletion):
+                        ready_completions.append((record.kind, record.payload))
+                    else:
+                        ready_events.append(
+                            (
+                                record.event_type_name,
+                                record.session_id,
+                                record.str_metadata,
+                                record.int_metadata,
+                            )
+                        )
+                if not pending:
+                    del self._pending_by_stream[stream_ptr]
+        for kind, payload in ready_completions:
+            super().record_completion_on_stream(0, kind, payload)
+        for (
+            event_type_name,
+            session_id,
+            str_metadata,
+            int_metadata,
+        ) in ready_events:
+            super().record_event_on_stream(
+                0,
+                event_type_name,
+                session_id,
+                str_metadata,
+                int_metadata,
+            )
