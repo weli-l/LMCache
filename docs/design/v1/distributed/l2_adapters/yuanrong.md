@@ -127,8 +127,11 @@ StoreController thread                yuanrong-l2 worker thread
     pop_completed_store_tasks()
 ```
 
-- A `ThreadPoolExecutor` with `num_workers` threads runs the blocking
-  SDK calls, so the controller threads never wait for the worker.
+- Three `ThreadPoolExecutor`s run the blocking SDK calls: lookup calls on
+  `lookup_workers` threads, load calls on `load_workers` threads and store
+  calls on `store_workers` threads (each defaults to `num_workers`), so
+  the controller threads never wait for the worker and a slow operation
+  does not head-of-line block another operation's SDK calls.
 - Two copy `ThreadPoolExecutor`s copy between L1 objects and SDK buffers:
   loads run on a pool of `load_copy_workers` threads and stores on a pool
   of `store_copy_workers` threads (each defaults to `copy_workers`). Each
@@ -343,7 +346,10 @@ object when two instances with different layouts share a pool.
 | `worker_addr` | unset | `host:port` of the yuanrong worker on this node. When unset, the SDK reads `DATASYSTEM_HOST` and `DATASYSTEM_PORT` from the environment. |
 | `connect_timeout_ms` | `9000` | Connection timeout passed to `KVClient`. Also the request timeout when `request_timeout_ms` is `0`. |
 | `request_timeout_ms` | `0` | Timeout of one SDK call. `0` makes the SDK use `connect_timeout_ms`. |
-| `num_workers` | `4` | Threads that run SDK calls. |
+| `num_workers` | `4` | Default thread count of the lookup, load and store SDK call pools. |
+| `lookup_workers` | `num_workers` | Threads that run lookup SDK calls. |
+| `load_workers` | `num_workers` | Threads that run load SDK calls. |
+| `store_workers` | `num_workers` | Threads that run store SDK calls. |
 | `copy_workers` | `4` | Default thread count of both copy pools. |
 | `load_copy_workers` | `copy_workers` | Threads that copy loaded objects into L1 objects. |
 | `store_copy_workers` | `copy_workers` | Threads that copy stored objects into SDK write buffers. |

@@ -3,9 +3,10 @@
 
 The adapter keeps KV cache objects in the host memory of a local
 yuanrong-datasystem worker through :class:`YuanrongKVClient`.  Blocking SDK
-calls run on a bounded thread pool, so the L2 controller threads never wait
-for the worker.  Bulk copies between L1 objects and SDK buffers run on
-separate load and store copy pools with GIL-releasing ``ctypes.memmove``.
+calls run on separate bounded lookup, load and store thread pools, so a slow
+operation does not head-of-line block another operation or the L2 controller
+threads.  Bulk copies between L1 objects and SDK buffers run on separate load
+and store copy pools with GIL-releasing ``ctypes.memmove``.
 """
 
 # Future
@@ -340,7 +341,14 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
     - ``worker_addr``: ``host:port`` of the yuanrong worker on this node.
     - ``connect_timeout_ms``: connection timeout of the SDK client.
     - ``request_timeout_ms``: timeout of one SDK call.
-    - ``num_workers``: worker threads for blocking SDK calls.
+    - ``num_workers``: default size of the lookup, load and store SDK call
+      pools.
+    - ``lookup_workers``: threads of the lookup SDK call pool; defaults to
+      ``num_workers``.
+    - ``load_workers``: threads of the load SDK call pool; defaults to
+      ``num_workers``.
+    - ``store_workers``: threads of the store SDK call pool; defaults to
+      ``num_workers``.
     - ``copy_workers``: default size of the load and store copy pools.
     - ``load_copy_workers``: threads of the load copy pool; defaults to
       ``copy_workers``.
@@ -357,6 +365,9 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
         connect_timeout_ms: int = 9000,
         request_timeout_ms: int = 0,
         num_workers: int = 4,
+        lookup_workers: int | None = None,
+        load_workers: int | None = None,
+        store_workers: int | None = None,
         copy_workers: int = 4,
         load_copy_workers: int | None = None,
         store_copy_workers: int | None = None,
@@ -367,6 +378,9 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
         self.connect_timeout_ms = connect_timeout_ms
         self.request_timeout_ms = request_timeout_ms
         self.num_workers = num_workers
+        self.lookup_workers = num_workers if lookup_workers is None else lookup_workers
+        self.load_workers = num_workers if load_workers is None else load_workers
+        self.store_workers = num_workers if store_workers is None else store_workers
         self.copy_workers = copy_workers
         self.load_copy_workers = (
             copy_workers if load_copy_workers is None else load_copy_workers
@@ -392,12 +406,16 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
         """
         worker_addr = d.get("worker_addr", "")
         _parse_worker_addr(worker_addr)
+        num_workers = cls._validate_num_workers(d.get("num_workers", 4))
         copy_workers = _integer_field(d, "copy_workers", 4, 1)
         cfg = cls(
             worker_addr=worker_addr,
             connect_timeout_ms=_integer_field(d, "connect_timeout_ms", 9000, 1),
             request_timeout_ms=_integer_field(d, "request_timeout_ms", 0, 0),
-            num_workers=cls._validate_num_workers(d.get("num_workers", 4)),
+            num_workers=num_workers,
+            lookup_workers=_integer_field(d, "lookup_workers", num_workers, 1),
+            load_workers=_integer_field(d, "load_workers", num_workers, 1),
+            store_workers=_integer_field(d, "store_workers", num_workers, 1),
             copy_workers=copy_workers,
             load_copy_workers=_integer_field(d, "load_copy_workers", copy_workers, 1),
             store_copy_workers=_integer_field(d, "store_copy_workers", copy_workers, 1),
@@ -418,8 +436,14 @@ class YuanrongL2AdapterConfig(L2AdapterConfigBase):
             "(default 9000)\n"
             "- request_timeout_ms (int): timeout of one SDK call "
             "(default 0: use connect_timeout_ms)\n"
-            "- num_workers (int): worker threads for blocking SDK calls "
+            "- num_workers (int): default threads of each SDK call pool "
             "(default 4)\n"
+            "- lookup_workers (int): threads that run lookup SDK calls "
+            "(default: num_workers)\n"
+            "- load_workers (int): threads that run load SDK calls "
+            "(default: num_workers)\n"
+            "- store_workers (int): threads that run store SDK calls "
+            "(default: num_workers)\n"
             "- copy_workers (int): default threads of each copy pool "
             "(default 4)\n"
             "- load_copy_workers (int): threads that copy loaded objects into "
@@ -482,9 +506,17 @@ class YuanrongL2Adapter(L2AdapterInterface):
         self._failed_task_count = 0
         self._lock = threading.Lock()
         self._closed = False
-        self._executor = ThreadPoolExecutor(
-            max_workers=config.num_workers,
-            thread_name_prefix="yuanrong-l2",
+        self._lookup_executor = ThreadPoolExecutor(
+            max_workers=config.lookup_workers,
+            thread_name_prefix="yuanrong-l2-lookup",
+        )
+        self._load_executor = ThreadPoolExecutor(
+            max_workers=config.load_workers,
+            thread_name_prefix="yuanrong-l2-load",
+        )
+        self._store_executor = ThreadPoolExecutor(
+            max_workers=config.store_workers,
+            thread_name_prefix="yuanrong-l2-store",
         )
         self._load_copy_workers = config.load_copy_workers
         self._store_copy_workers = config.store_copy_workers
@@ -501,9 +533,12 @@ class YuanrongL2Adapter(L2AdapterInterface):
         )
 
         logger.info(
-            "Initialized YuanrongL2Adapter (worker_addr=%s workers=%d)",
+            "Initialized YuanrongL2Adapter "
+            "(worker_addr=%s lookup_workers=%d load_workers=%d store_workers=%d)",
             config.worker_addr or "<from environment>",
-            config.num_workers,
+            config.lookup_workers,
+            config.load_workers,
+            config.store_workers,
         )
 
     def get_store_event_fd(self) -> int:
@@ -525,7 +560,12 @@ class YuanrongL2Adapter(L2AdapterInterface):
             self._next_task_id += 1
             submitted_at = time.perf_counter()
             if not self._enqueue(
-                self._store, list(keys), list(objects), task_id, submitted_at
+                self._store_executor,
+                self._store,
+                list(keys),
+                list(objects),
+                task_id,
+                submitted_at,
             ):
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
         return task_id
@@ -545,7 +585,13 @@ class YuanrongL2Adapter(L2AdapterInterface):
             task_id = self._next_task_id
             self._next_task_id += 1
             submitted_at = time.perf_counter()
-            if not self._enqueue(self._lookup, list(keys), task_id, submitted_at):
+            if not self._enqueue(
+                self._lookup_executor,
+                self._lookup,
+                list(keys),
+                task_id,
+                submitted_at,
+            ):
                 self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
         return task_id
 
@@ -574,7 +620,12 @@ class YuanrongL2Adapter(L2AdapterInterface):
             self._next_task_id += 1
             submitted_at = time.perf_counter()
             if not self._enqueue(
-                self._load, list(keys), list(objects), task_id, submitted_at
+                self._load_executor,
+                self._load,
+                list(keys),
+                list(objects),
+                task_id,
+                submitted_at,
             ):
                 self._completed_load_tasks[task_id] = Bitmap(len(keys))
         return task_id
@@ -652,7 +703,12 @@ class YuanrongL2Adapter(L2AdapterInterface):
                 return
             self._closed = True
         # A running task signals its event fd, so the fds stay open until it ends.
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        for executor in (
+            self._lookup_executor,
+            self._load_executor,
+            self._store_executor,
+        ):
+            executor.shutdown(wait=True, cancel_futures=True)
         # Running load and store tasks have already waited for their copy
         # jobs, so no copy job can still touch an L1 buffer.
         self._load_copy_executor.shutdown(wait=True)
@@ -662,13 +718,19 @@ class YuanrongL2Adapter(L2AdapterInterface):
         self._load_efd.close()
         logger.info("YuanrongL2Adapter closed")
 
-    def _enqueue(self, work: Callable[..., None], *args: object) -> bool:
-        """Queue ``work(*args)`` on a worker thread.
+    def _enqueue(
+        self,
+        executor: ThreadPoolExecutor,
+        work: Callable[..., None],
+        *args: object,
+    ) -> bool:
+        """Queue ``work(*args)`` on an SDK call pool.
 
         The caller holds ``_lock``, so a task is either queued before
         :meth:`close` shuts the executor down or not at all.
 
         Args:
+            executor: SDK call pool for the operation.
             work: The worker function.
             *args: Its arguments.
 
@@ -677,7 +739,7 @@ class YuanrongL2Adapter(L2AdapterInterface):
         """
         if self._closed:
             return False
-        self._executor.submit(work, *args)
+        executor.submit(work, *args)
         return True
 
     def _store(

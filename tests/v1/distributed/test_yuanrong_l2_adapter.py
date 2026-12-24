@@ -900,6 +900,103 @@ class TestLatencyStats:
             "keys=2, bytes=128"
         ) in adapter_logs
 
+    def test_lookup_sdk_call_does_not_block_store_or_load(
+        self,
+        fake_client: _FakeKVClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = YuanrongL2AdapterConfig.from_dict(
+            {
+                "type": "yuanrong",
+                "worker_addr": _TEST_WORKER_ADDR,
+                "num_workers": 1,
+            }
+        )
+        adapter = YuanrongL2Adapter(
+            cfg, kv_client=cast(YuanrongKVClientInterface, fake_client)
+        )
+        release_lookup = threading.Event()
+        try:
+            stored_key = create_object_key(1)
+            store(adapter, [stored_key], [create_memory_obj(fill_value=2.0)])
+
+            original_exist = fake_client.exist
+            lookup_started = threading.Event()
+
+            def blocking_exist(keys: Sequence[str]) -> list[bool]:
+                lookup_started.set()
+                assert release_lookup.wait(5.0)
+                return original_exist(keys)
+
+            monkeypatch.setattr(fake_client, "exist", blocking_exist)
+            lookup_task = adapter.submit_lookup_and_lock_task(
+                [stored_key], {0: _EMPTY_LAYOUT}
+            )
+            assert lookup_started.wait(5.0)
+
+            new_key = create_object_key(2)
+            assert store(adapter, [new_key], [create_memory_obj()]).is_successful()
+            loaded = create_memory_obj(fill_value=0.0)
+            bm = load(adapter, [stored_key], [loaded], timeout=5.0)
+            assert bm is not None and bm.test(0) is True
+            assert torch.allclose(float_values(loaded), torch.full((16,), 2.0))
+
+            release_lookup.set()
+            assert wait_for_event_fd(adapter.get_lookup_and_lock_event_fd(), 5.0)
+            lookup_result = adapter.query_lookup_and_lock_result(lookup_task)
+            assert lookup_result is not None and lookup_result.test(0) is True
+        finally:
+            release_lookup.set()
+            adapter.close()
+
+    def test_store_sdk_call_does_not_block_load(
+        self,
+        fake_client: _FakeKVClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = YuanrongL2AdapterConfig.from_dict(
+            {
+                "type": "yuanrong",
+                "worker_addr": _TEST_WORKER_ADDR,
+                "num_workers": 1,
+            }
+        )
+        adapter = YuanrongL2Adapter(
+            cfg, kv_client=cast(YuanrongKVClientInterface, fake_client)
+        )
+        release_store = threading.Event()
+        try:
+            stored_key = create_object_key(1)
+            store(adapter, [stored_key], [create_memory_obj(fill_value=3.0)])
+
+            original_mcreate = fake_client.mcreate
+            store_started = threading.Event()
+
+            def blocking_mcreate(
+                keys: Sequence[str], sizes: Sequence[int]
+            ) -> list[YuanrongWriteBuffer]:
+                store_started.set()
+                assert release_store.wait(5.0)
+                return original_mcreate(keys, sizes)
+
+            monkeypatch.setattr(fake_client, "mcreate", blocking_mcreate)
+            store_task = adapter.submit_store_task(
+                [create_object_key(2)], [create_memory_obj()]
+            )
+            assert store_started.wait(5.0)
+
+            loaded = create_memory_obj(fill_value=0.0)
+            bm = load(adapter, [stored_key], [loaded], timeout=5.0)
+            assert bm is not None and bm.test(0) is True
+            assert torch.allclose(float_values(loaded), torch.full((16,), 3.0))
+
+            release_store.set()
+            assert wait_for_event_fd(adapter.get_store_event_fd(), 5.0)
+            assert adapter.pop_completed_store_tasks()[store_task].is_successful()
+        finally:
+            release_store.set()
+            adapter.close()
+
     def test_store_copy_is_serialized_and_load_copy_is_isolated(
         self,
         fake_client: _FakeKVClient,
@@ -1229,6 +1326,9 @@ class TestConfig:
         assert cfg.connect_timeout_ms == 9000
         assert cfg.request_timeout_ms == 0
         assert cfg.num_workers == 4
+        assert cfg.lookup_workers == 4
+        assert cfg.load_workers == 4
+        assert cfg.store_workers == 4
         assert cfg.copy_workers == 4
         assert cfg.load_copy_workers == 4
         assert cfg.store_copy_workers == 4
@@ -1243,6 +1343,9 @@ class TestConfig:
                 "connect_timeout_ms": 5000,
                 "request_timeout_ms": 1000,
                 "num_workers": 8,
+                "lookup_workers": 5,
+                "load_workers": 6,
+                "store_workers": 7,
                 "copy_workers": 6,
                 "load_copy_workers": 3,
                 "store_copy_workers": 2,
@@ -1254,11 +1357,20 @@ class TestConfig:
         assert cfg.connect_timeout_ms == 5000
         assert cfg.request_timeout_ms == 1000
         assert cfg.num_workers == 8
+        assert cfg.lookup_workers == 5
+        assert cfg.load_workers == 6
+        assert cfg.store_workers == 7
         assert cfg.copy_workers == 6
         assert cfg.load_copy_workers == 3
         assert cfg.store_copy_workers == 2
         assert cfg.store_copy_concurrency == 2
         assert cfg.max_capacity_gb == 2.5
+
+    def test_from_dict_uses_num_workers_for_three_sdk_pools(self) -> None:
+        cfg = YuanrongL2AdapterConfig.from_dict({"type": "yuanrong", "num_workers": 5})
+        assert cfg.lookup_workers == 5
+        assert cfg.load_workers == 5
+        assert cfg.store_workers == 5
 
     def test_from_dict_uses_copy_workers_for_both_pools(self) -> None:
         cfg = YuanrongL2AdapterConfig.from_dict({"type": "yuanrong", "copy_workers": 6})
@@ -1282,6 +1394,12 @@ class TestConfig:
             ("request_timeout_ms", 1.5),
             ("num_workers", 0),
             ("num_workers", 2.0),
+            ("lookup_workers", 0),
+            ("lookup_workers", 2.0),
+            ("load_workers", 0),
+            ("load_workers", 2.0),
+            ("store_workers", 0),
+            ("store_workers", 2.0),
             ("copy_workers", 0),
             ("copy_workers", 2.0),
             ("load_copy_workers", 0),
@@ -1304,6 +1422,9 @@ class TestConfig:
             "connect_timeout_ms",
             "request_timeout_ms",
             "num_workers",
+            "lookup_workers",
+            "load_workers",
+            "store_workers",
             "copy_workers",
             "load_copy_workers",
             "store_copy_workers",
