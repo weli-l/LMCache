@@ -15,13 +15,14 @@ from __future__ import annotations
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Protocol, runtime_checkable
 import re
 
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.key_codec import format_storage_key
+from lmcache.v1.distributed.key_codec import encode_tags
 
 logger = init_logger(__name__)
 
@@ -41,6 +42,23 @@ _NOT_FOUND_STATUSES = ("code: [K_NOT_FOUND]", "code: [Key not found]")
 _NOT_FOUND_STATUS = _NOT_FOUND_STATUSES[0]
 
 
+@lru_cache(maxsize=1024)
+def _encode_key_part(part: str) -> str:
+    """Percent-encode characters outside the yuanrong key alphabet."""
+    if not _unsafe_key_chars.search(part):
+        return part
+    return _unsafe_key_chars.sub(
+        lambda match: "".join(f"%{byte:02X}" for byte in match.group().encode()),
+        part,
+    )
+
+
+@lru_cache(maxsize=4096)
+def _encoded_key_prefix(model_name: str, kv_rank: int, object_group_id: int) -> str:
+    """Return the cached ``{model}@{rank}@{group}@`` prefix of a yuanrong key."""
+    return f"{_encode_key_part(model_name)}@{kv_rank:08x}@{object_group_id:x}@"
+
+
 def object_key_to_yuanrong_key(key: ObjectKey) -> str:
     """Return the yuanrong key of an LMCache object.
 
@@ -56,11 +74,30 @@ def object_key_to_yuanrong_key(key: ObjectKey) -> str:
     Returns:
         The key to pass to yuanrong calls.
     """
-    name = format_storage_key(key, "{model}@{rank}@{group}@{hash}{suffix}")
-    return _unsafe_key_chars.sub(
-        lambda match: "".join(f"%{byte:02X}" for byte in match.group().encode()),
-        name,
-    )
+    prefix = _encoded_key_prefix(key.model_name, key.kv_rank, key.object_group_id)
+    chunk_hex = key.chunk_hash.hex()
+    tags = key.identity.tags
+    if not key.cache_salt and not tags:
+        return f"{prefix}{chunk_hex}"
+    salt = _encode_key_part(key.cache_salt)
+    if not tags:
+        return f"{prefix}{chunk_hex}@{salt}"
+    token = _encode_key_part(encode_tags(tags))
+    return f"{prefix}{chunk_hex}@{salt}@{token}"
+
+
+@dataclass(frozen=True)
+class YuanrongReadBuffer:
+    """A read-only object buffer returned by :meth:`get`.
+
+    Attributes:
+        handle: Opaque SDK buffer object kept alive until the caller
+            finishes reading ``view``.
+        view: Read-only memoryview of the object memory.
+    """
+
+    handle: object
+    view: memoryview
 
 
 @dataclass(frozen=True)
@@ -148,17 +185,17 @@ class YuanrongKVClientInterface(Protocol):
         """
         ...
 
-    def get(self, keys: Sequence[str]) -> list[memoryview | None]:
+    def get(self, keys: Sequence[str]) -> list[YuanrongReadBuffer | None]:
         """Return the value of each key.
 
         Args:
             keys: The keys to read.
 
         Returns:
-            One memoryview per key, or ``None`` for a key that does not
-            exist, also when that is true for every key of the call.  A
-            memoryview keeps the worker buffer that backs it alive until
-            the caller drops it.
+            One :class:`YuanrongReadBuffer` per key, or ``None`` for a key
+            that does not exist, also when that is true for every key of the
+            call.  Each buffer keeps the SDK handle that backs its memoryview
+            alive until the caller drops it.
 
         Raises:
             RuntimeError: If the call fails.
@@ -266,7 +303,7 @@ class YuanrongKVClient(YuanrongKVClientInterface):
         """See :meth:`YuanrongKVClientInterface.exist`."""
         return self._client.exist(list(keys))
 
-    def get(self, keys: Sequence[str]) -> list[memoryview | None]:
+    def get(self, keys: Sequence[str]) -> list[YuanrongReadBuffer | None]:
         """See :meth:`YuanrongKVClientInterface.get`."""
         try:
             buffers = self._client.get_read_only_buffers(list(keys))
@@ -278,7 +315,10 @@ class YuanrongKVClient(YuanrongKVClientInterface):
                 raise
             return [None] * len(keys)
         return [
-            None if buffer is None else buffer.immutable_data() for buffer in buffers
+            None
+            if buffer is None
+            else YuanrongReadBuffer(handle=buffer, view=buffer.immutable_data())
+            for buffer in buffers
         ]
 
     def delete(self, keys: Sequence[str]) -> list[str]:

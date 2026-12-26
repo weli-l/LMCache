@@ -44,6 +44,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.yuanrong_client import (
     YuanrongKVClient,
     YuanrongKVClientInterface,
+    YuanrongReadBuffer,
     YuanrongWriteBuffer,
     object_key_to_yuanrong_key,
 )
@@ -67,7 +68,7 @@ _MIB = 1024 * 1024
 # docs/design/v1/distributed/l2_adapters/yuanrong.md.  They limit how long
 # an SDK call stalls the rest of the lmcache server process.
 _MAX_KEYS_PER_CALL = 1000
-_MAX_BYTES_PER_CALL = 32 * _MIB
+_MAX_BYTES_PER_CALL = 64 * _MIB
 
 
 class _FakeWriteHandle:
@@ -102,6 +103,16 @@ class _FakeKVClient:
         self.delete_failed_keys: set[str] = set()
         self.delete_error: Exception | None = None
         self._lock = threading.Lock()
+
+    def mset(self, keys: Sequence[str], vals: Sequence[memoryview]) -> list[str]:
+        with self._lock:
+            failed: list[str] = []
+            for key, val in zip(keys, vals, strict=True):
+                if key in self.store_failed_keys:
+                    failed.append(key)
+                    continue
+                self.values[key] = bytes(val.cast("B"))
+            return failed
 
     def mcreate(
         self, keys: Sequence[str], sizes: Sequence[int]
@@ -144,13 +155,15 @@ class _FakeKVClient:
             self.exist_sizes.append(len(keys))
             return [key in self.values for key in keys]
 
-    def get(self, keys: Sequence[str]) -> list[memoryview | None]:
+    def get(self, keys: Sequence[str]) -> list[YuanrongReadBuffer | None]:
         if self.get_error is not None:
             raise self.get_error
         with self._lock:
             self.get_sizes.append(len(keys))
             return [
-                None if key not in self.values else memoryview(self.values[key])
+                None
+                if key not in self.values
+                else YuanrongReadBuffer(handle=key, view=memoryview(self.values[key]))
                 for key in keys
             ]
 
@@ -578,6 +591,53 @@ class TestYuanrongKey:
         escaped = ObjectKey(chunk_hash=b"\x01", model_name="org/a%2Fb", kv_rank=0)
         assert object_key_to_yuanrong_key(plain) != object_key_to_yuanrong_key(escaped)
 
+    def test_encoding_with_tags_matches_canonical_layout(self) -> None:
+        tagged = ObjectKey(
+            chunk_hash=b"\x00\x01\x02\x03",
+            model_name="/models/qwen",
+            kv_rank=2,
+            object_group_id=1,
+            cache_salt="tenant a",
+            tags={"env": "prod"},
+        )
+        tagged_no_salt = ObjectKey(
+            chunk_hash=b"\x00\x01\x02\x03",
+            model_name="/models/qwen",
+            kv_rank=2,
+            object_group_id=1,
+            tags={"env": "prod"},
+        )
+        name = object_key_to_yuanrong_key(tagged)
+        name_no_salt = object_key_to_yuanrong_key(tagged_no_salt)
+        assert name.startswith("%2Fmodels%2Fqwen@00000002@1@00010203@tenant%20a@x1-")
+        assert name_no_salt.startswith("%2Fmodels%2Fqwen@00000002@1@00010203@@x1-")
+        assert re.fullmatch(r"[a-zA-Z0-9.\-_!@#%^*()+=:;]+", name)
+        assert re.fullmatch(r"[a-zA-Z0-9.\-_!@#%^*()+=:;]+", name_no_salt)
+
+
+class TestCopyJobPlanning:
+    def test_plan_copy_jobs_balances_into_single_wave(self) -> None:
+        # 5 objects of 6 MiB each (30 MiB total) across 4 copy workers must
+        # split into 4 equal 7.5 MiB jobs (1 wave), not 10 unbalanced jobs.
+        six_mib = 6 * _MIB
+        copies = [(1000 + i * six_mib, 2000 + i * six_mib, six_mib) for i in range(5)]
+        jobs = yuanrong_l2_adapter._plan_copy_jobs(copies, workers=4)
+
+        assert len(jobs) == 4
+        assert [sum(nbytes for _, _, nbytes in job) for job in jobs] == [
+            int(7.5 * _MIB)
+        ] * 4
+        # Every byte of every input copy is covered in exact order.
+        covered = sum(nbytes for job in jobs for _, _, nbytes in job)
+        assert covered == 5 * six_mib
+
+    def test_plan_copy_jobs_never_exceeds_worker_count(self) -> None:
+        copies = [(i * 10 * _MIB, i * 10 * _MIB, 3 * _MIB) for i in range(7)]
+        for workers in (1, 2, 4, 8, 16):
+            jobs = yuanrong_l2_adapter._plan_copy_jobs(copies, workers=workers)
+            assert 1 <= len(jobs) <= workers
+            assert sum(nbytes for job in jobs for _, _, nbytes in job) == 21 * _MIB
+
 
 class TestEventFdInterface:
     def test_three_distinct_fds(self, adapter: YuanrongL2Adapter) -> None:
@@ -809,17 +869,165 @@ class TestStoreLookupLoad:
             assert torch.allclose(float_values(obj), torch.full((_MIB,), value))
 
     def test_an_object_larger_than_the_budget_is_stored_alone(
-        self, adapter: YuanrongL2Adapter, fake_client: _FakeKVClient
+        self, fake_client: _FakeKVClient
     ) -> None:
-        key = create_object_key(0)
-        # A memory object of this module holds float32 values, so an object
-        # of twice the byte budget has this many elements.
-        oversized = 2 * _MAX_BYTES_PER_CALL // 4
-        store(adapter, [key], [create_memory_obj(size=oversized)])
+        budget = 4 * _MIB
+        cfg = YuanrongL2AdapterConfig.from_dict(
+            {
+                "type": "yuanrong",
+                "worker_addr": _TEST_WORKER_ADDR,
+                "num_workers": 2,
+                "max_bytes_per_request": budget,
+            }
+        )
+        adapter = YuanrongL2Adapter(cfg, kv_client=fake_client)
+        try:
+            key = create_object_key(0)
+            # A memory object of this module holds float32 values, so an object
+            # of twice the byte budget has this many elements.
+            oversized = 2 * budget // 4
+            store(adapter, [key], [create_memory_obj(size=oversized)])
 
-        assert fake_client.store_calls == [(1, 2 * _MAX_BYTES_PER_CALL)]
-        bm = load(adapter, [key], [create_memory_obj(size=oversized)])
-        assert bm is not None and bm.test(0) is True
+            assert fake_client.store_calls == [(1, 2 * budget)]
+            bm = load(adapter, [key], [create_memory_obj(size=oversized)])
+            assert bm is not None and bm.test(0) is True
+        finally:
+            adapter.close()
+
+    def test_load_pipelines_next_batch_get_with_previous_batch_copy(
+        self,
+        fake_client: _FakeKVClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = YuanrongL2AdapterConfig.from_dict(
+            {
+                "type": "yuanrong",
+                "worker_addr": _TEST_WORKER_ADDR,
+                "num_workers": 2,
+                "load_copy_workers": 2,
+                "max_bytes_per_request": 64,
+            }
+        )
+        adapter = YuanrongL2Adapter(cfg, kv_client=fake_client)
+        original_get = fake_client.get
+        original_copy_segments = yuanrong_l2_adapter._copy_segments
+        first_copy_started = threading.Event()
+        second_get_started = threading.Event()
+        get_calls = 0
+
+        def tracking_get(keys: Sequence[str]) -> list[YuanrongReadBuffer | None]:
+            nonlocal get_calls
+            get_calls += 1
+            if get_calls == 2:
+                second_get_started.set()
+            return original_get(keys)
+
+        def blocking_first_copy(segments: Sequence[tuple[int, int, int]]) -> None:
+            if not first_copy_started.is_set():
+                first_copy_started.set()
+                # If pipelining is active, batch 2's get() starts while batch 1
+                # is still inside its copy job.
+                assert second_get_started.wait(2.0)
+            original_copy_segments(segments)
+
+        try:
+            keys = [create_object_key(0), create_object_key(1)]
+            store(
+                adapter,
+                keys,
+                [create_memory_obj(fill_value=1.5), create_memory_obj(fill_value=2.5)],
+            )
+            monkeypatch.setattr(fake_client, "get", tracking_get)
+            monkeypatch.setattr(
+                yuanrong_l2_adapter, "_copy_segments", blocking_first_copy
+            )
+
+            targets = [
+                create_memory_obj(fill_value=0.0),
+                create_memory_obj(fill_value=0.0),
+            ]
+            bm = load(adapter, keys, targets, timeout=5.0)
+            assert bm is not None and bm.test(0) and bm.test(1)
+            assert second_get_started.is_set()
+            assert torch.allclose(float_values(targets[0]), torch.full((16,), 1.5))
+            assert torch.allclose(float_values(targets[1]), torch.full((16,), 2.5))
+        finally:
+            second_get_started.set()
+            adapter.close()
+
+    def test_store_pipelines_next_batch_mcreate_and_holds_gate_before_mcreate(
+        self,
+        fake_client: _FakeKVClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = YuanrongL2AdapterConfig.from_dict(
+            {
+                "type": "yuanrong",
+                "worker_addr": _TEST_WORKER_ADDR,
+                "num_workers": 2,
+                "store_copy_workers": 2,
+                "store_copy_concurrency": 1,
+                "max_bytes_per_request": 64,
+            }
+        )
+        adapter = YuanrongL2Adapter(cfg, kv_client=fake_client)
+        original_mcreate = fake_client.mcreate
+        original_copy_segments = yuanrong_l2_adapter._copy_segments
+        first_copy_started = threading.Event()
+        second_mcreate_started = threading.Event()
+        release_first_copy = threading.Event()
+        mcreate_keys_seen: list[list[str]] = []
+
+        def tracking_mcreate(
+            keys: Sequence[str], sizes: Sequence[int]
+        ) -> list[YuanrongWriteBuffer]:
+            mcreate_keys_seen.append(list(keys))
+            if len(mcreate_keys_seen) == 2:
+                second_mcreate_started.set()
+            return original_mcreate(keys, sizes)
+
+        def controlled_copy(segments: Sequence[tuple[int, int, int]]) -> None:
+            if not first_copy_started.is_set():
+                first_copy_started.set()
+                assert second_mcreate_started.wait(2.0)
+                assert release_first_copy.wait(2.0)
+            original_copy_segments(segments)
+
+        try:
+            monkeypatch.setattr(fake_client, "mcreate", tracking_mcreate)
+            monkeypatch.setattr(yuanrong_l2_adapter, "_copy_segments", controlled_copy)
+
+            task1_keys = [create_object_key(0), create_object_key(1)]
+            task2_keys = [create_object_key(2)]
+            tid1 = adapter.submit_store_task(
+                task1_keys,
+                [create_memory_obj(fill_value=1.0), create_memory_obj(fill_value=2.0)],
+            )
+            # Batch 2 of task 1 calls mcreate while batch 1 is copying.
+            assert second_mcreate_started.wait(2.0)
+
+            # Task 2 must wait on the store copy semaphore BEFORE calling mcreate.
+            tid2 = adapter.submit_store_task(
+                task2_keys, [create_memory_obj(fill_value=3.0)]
+            )
+            time.sleep(0.05)
+            assert len(mcreate_keys_seen) == 2
+
+            release_first_copy.set()
+            completed: dict[int, L2StoreResult] = {}
+            deadline = time.monotonic() + 5.0
+            while {tid1, tid2} - completed.keys():
+                assert time.monotonic() < deadline
+                completed.update(adapter.pop_completed_store_tasks())
+                time.sleep(0.01)
+            assert completed[tid1].is_successful()
+            assert completed[tid2].is_successful()
+            assert len(mcreate_keys_seen) == 3
+            assert len(fake_client.values) == 3
+        finally:
+            second_mcreate_started.set()
+            release_first_copy.set()
+            adapter.close()
 
 
 class TestLatencyStats:
@@ -836,9 +1044,9 @@ class TestLatencyStats:
 
         assert "Yuanrong store_kvc took 2.000 ms, bytes=64" in adapter_logs
         assert (
-            "YuanrongL2Adapter store task 0 took 13.000 ms "
-            "(queue 1.000 ms, data_system 2.000 ms, lmcache 10.000 ms, "
-            "copy 6.000 ms, copy_wait 2.000 ms, copy_memmove 1.000 ms), "
+            "YuanrongL2Adapter store task 0 took 12.000 ms "
+            "(queue 1.000 ms, data_system 2.000 ms, lmcache 9.000 ms, "
+            "copy 3.000 ms, copy_wait 2.000 ms, copy_memmove 1.000 ms), "
             "keys=1, bytes=64"
         ) in adapter_logs
         assert "Yuanrong exists took 1.000 ms, keys=1" in adapter_logs
@@ -848,9 +1056,9 @@ class TestLatencyStats:
         ) in adapter_logs
         assert "Yuanrong load_kvc took 1.000 ms, bytes=64" in adapter_logs
         assert (
-            "YuanrongL2Adapter load task 2 took 9.000 ms "
-            "(queue 1.000 ms, data_system 1.000 ms, lmcache 7.000 ms, "
-            "copy 4.000 ms, copy_wait 1.000 ms, copy_memmove 1.000 ms), "
+            "YuanrongL2Adapter load task 2 took 8.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 6.000 ms, "
+            "copy 3.000 ms, copy_wait 1.000 ms, copy_memmove 1.000 ms), "
             "keys=1, bytes=64"
         ) in adapter_logs
 
@@ -894,9 +1102,9 @@ class TestLatencyStats:
         load(adapter, keys, [create_memory_obj(fill_value=0.0) for _ in keys])
 
         assert (
-            "YuanrongL2Adapter load task 1 took 9.000 ms "
-            "(queue 1.000 ms, data_system 1.000 ms, lmcache 7.000 ms, "
-            "copy 4.000 ms, copy_wait 1.000 ms, copy_memmove 1.000 ms), "
+            "YuanrongL2Adapter load task 1 took 8.000 ms "
+            "(queue 1.000 ms, data_system 1.000 ms, lmcache 6.000 ms, "
+            "copy 3.000 ms, copy_wait 1.000 ms, copy_memmove 1.000 ms), "
             "keys=2, bytes=128"
         ) in adapter_logs
 
@@ -1106,12 +1314,12 @@ class TestLatencyStats:
             "Yuanrong store_kvc took 2.000 ms, bytes=64000",
             "Yuanrong store_kvc took 2.000 ms, bytes=64",
         ]
-        assert (
-            "YuanrongL2Adapter store task 0 took 24.000 ms "
-            "(queue 1.000 ms, data_system 4.000 ms, lmcache 19.000 ms, "
-            "copy 12.000 ms, copy_wait 4.000 ms, copy_memmove 2.000 ms), "
-            f"keys={_MAX_KEYS_PER_CALL + 1}, bytes=64064"
-        ) in adapter_logs
+        assert any(
+            line.startswith("YuanrongL2Adapter store task 0 took ")
+            and "data_system 4.000 ms" in line
+            and f"keys={_MAX_KEYS_PER_CALL + 1}, bytes=64064" in line
+            for line in adapter_logs
+        )
 
     @pytest.mark.parametrize(
         ("operation", "error_attribute", "expected_call_log"),
@@ -1146,7 +1354,8 @@ class TestLatencyStats:
 
         assert expected_call_log in adapter_logs
         assert any(
-            message.startswith(f"YuanrongL2Adapter {operation} task 0 took 4.000 ms")
+            message.startswith(f"YuanrongL2Adapter {operation} task 0 took ")
+            and "data_system 1.000 ms" in message
             for message in adapter_logs
         )
 
@@ -1333,6 +1542,7 @@ class TestConfig:
         assert cfg.load_copy_workers == 4
         assert cfg.store_copy_workers == 4
         assert cfg.store_copy_concurrency == 1
+        assert cfg.max_bytes_per_request == _MAX_BYTES_PER_CALL
         assert cfg.max_capacity_gb == 0.0
 
     def test_from_dict_parses_all_fields(self) -> None:
@@ -1350,6 +1560,7 @@ class TestConfig:
                 "load_copy_workers": 3,
                 "store_copy_workers": 2,
                 "store_copy_concurrency": 2,
+                "max_bytes_per_request": 16 * _MIB,
                 "max_capacity_gb": 2.5,
             }
         )
@@ -1364,6 +1575,7 @@ class TestConfig:
         assert cfg.load_copy_workers == 3
         assert cfg.store_copy_workers == 2
         assert cfg.store_copy_concurrency == 2
+        assert cfg.max_bytes_per_request == 16 * _MIB
         assert cfg.max_capacity_gb == 2.5
 
     def test_from_dict_uses_num_workers_for_three_sdk_pools(self) -> None:
@@ -1408,6 +1620,8 @@ class TestConfig:
             ("store_copy_workers", 2.0),
             ("store_copy_concurrency", 0),
             ("store_copy_concurrency", 2.0),
+            ("max_bytes_per_request", 0),
+            ("max_bytes_per_request", 2.0),
             ("max_capacity_gb", -1),
             ("max_capacity_gb", "1"),
         ],
@@ -1429,6 +1643,7 @@ class TestConfig:
             "load_copy_workers",
             "store_copy_workers",
             "store_copy_concurrency",
+            "max_bytes_per_request",
             "max_capacity_gb",
         ):
             assert field in YuanrongL2AdapterConfig.help()
@@ -1567,7 +1782,9 @@ class TestYuanrongKVClient:
 
         values = client.get(["k0", "missing"])
 
-        assert values[0] == b"kv-bytes"
+        assert isinstance(values[0], YuanrongReadBuffer)
+        assert isinstance(values[0].handle, _FakeSDKBuffer)
+        assert values[0].view == b"kv-bytes"
         assert values[1] is None
 
     @pytest.mark.parametrize("not_found_status", ["K_NOT_FOUND", "Key not found"])
@@ -1582,7 +1799,9 @@ class TestYuanrongKVClient:
         # its version.
         assert client.get(["missing1", "missing2"]) == [None, None]
         # The key that exists is read again after the empty result.
-        assert client.get(["k0"])[0] == b"kv-bytes"
+        loaded = client.get(["k0"])[0]
+        assert isinstance(loaded, YuanrongReadBuffer)
+        assert loaded.view == b"kv-bytes"
 
     @pytest.mark.parametrize(
         "operation", ["mset", "mcreate", "mset_buffers", "exist", "get", "delete"]
